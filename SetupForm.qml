@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Connecting to a console, inside the panel: find it, trust its certificate,
@@ -9,9 +10,9 @@ Column {
   id: form
 
   property var sauron: null
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property color dim: Qt.darker(foreground, 1.55)
-  property color urgent: Color.urgent
+  property color urgent: Commons.Color.urgent
   property string fontFamily: Style.font.family
 
   readonly property var loaded: sauron ? sauron.setupLoaded : null
@@ -28,10 +29,19 @@ Column {
     && loaded.host === hostField.text.trim()
   property bool liveOn: false
 
+  signal closeRequested()
+
   readonly property string errorField: saved && !saved.ok ? String(saved.field || "") : ""
   readonly property string errorText: saved && !saved.ok ? String(saved.message || "") : ""
+  readonly property Item initialFocusItem: hostField.text === "" || !ready ? hostField : keyField
 
   spacing: Style.spacing.lg
+
+  Keys.onEscapePressed: function(event) {
+    event.accepted = true
+    if (loaded !== null && loaded.configured && sauron) sauron.closeSetup()
+    else closeRequested()
+  }
 
   function reset() {
     var l = loaded
@@ -43,7 +53,7 @@ Column {
     liveOn = l ? String(l.username || "") !== "" : false
     trusted = false
     if (hostField.text !== "") findConsole()
-    Qt.callLater(function() { (hostField.text === "" ? hostField : keyField).forceActiveFocus() })
+    Qt.callLater(function() { initialFocusItem.forceActiveFocus() })
   }
 
   function findConsole() {

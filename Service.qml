@@ -109,7 +109,7 @@ Item {
   function entryFor(config) {
     var layout = config && config.layout ? config.layout : null
     if (!layout) return {}
-    var sections = ["left", "center", "right"]
+    var sections = Util.barSections
     for (var s = 0; s < sections.length; s++) {
       var list = layout[sections[s]] || []
       for (var i = 0; i < list.length; i++) if (list[i] && list[i].id === pluginId) return list[i]
@@ -200,7 +200,7 @@ Item {
   // Opens the panel on the connect form.
   function setup() {
     openSetup()
-    if (shell) shell.toggle(pluginId, "{}")
+    if (shell) shell.summon(pluginId, "{}")
   }
 
   function openSetup() {
@@ -478,7 +478,7 @@ Item {
   }
 
   FileView {
-    path: root.home + "/.local/state/omarchy/notifications.json"
+    path: root.home + "/.local/state/omarchy/notifications/quiet.json"
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
@@ -488,7 +488,7 @@ Item {
     onLoadFailed: root.dnd = false
   }
 
-  IpcHandler {
+  ShellIpc {
     target: "sauron"
 
     function toggle(): void { if (root.shell) root.shell.toggle(root.pluginId, "{}") }
