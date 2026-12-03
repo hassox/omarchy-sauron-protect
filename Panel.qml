@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Controls
-import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Kinds.js" as Kinds
 
@@ -17,8 +17,8 @@ Panel {
   readonly property var sauron: bar && bar.shell ? bar.shell.serviceFor(pluginId) : null
   readonly property string watchKey: "panel-" + Math.random().toString(36).slice(2)
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -256,8 +256,9 @@ Panel {
     if (!opened) return
     cursorActive = false
     if (panelFlick) panelFlick.contentY = 0
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    Qt.callLater(function() { (setupOpen ? setupForm.initialFocusItem : keyCatcher).forceActiveFocus() })
   }
+  onSetupOpenChanged: if (opened) Qt.callLater(function() { (setupOpen ? setupForm.initialFocusItem : keyCatcher).forceActiveFocus() })
   onSectionsChanged: if (cursorActive) ensureCursor()
   Component.onDestruction: if (sauron) sauron.setWatching(watchKey, false)
 
@@ -274,7 +275,7 @@ Panel {
           color: root.online ? root.barForeground : Qt.darker(root.barForeground, 1.55)
           openness: root.eyeOpenness
           wary: root.eyeWary
-          seeing: root.eyeSeeing
+          seeing: root.eyeSeeing && (!root.bar || (!root.bar.barHidden && !root.bar.sessionLocked))
         }
       }
     }
@@ -291,13 +292,14 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    focusTarget: root.setupOpen ? setupForm.initialFocusItem : keyCatcher
     contentWidth: panel.fittedContentWidth(root.panelWidth + panel.padding * 2 + Border.left(panel.borderSpec) + Border.right(panel.borderSpec))
     contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(900))
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      blocked: root.setupOpen
       onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
       // Enter with no cursor yet goes straight to the fix when there is one.
       onActivateRequested: {
@@ -344,7 +346,7 @@ Panel {
                 color: root.online ? root.foreground : root.dim
                 openness: root.eyeOpenness
                 wary: root.eyeWary
-                seeing: root.eyeSeeing
+                seeing: root.eyeSeeing && root.opened
               }
             }
             trailingControl: Component {
@@ -359,6 +361,7 @@ Panel {
           }
 
           SetupForm {
+            id: setupForm
             visible: root.setupOpen
             width: parent.width
             sauron: root.sauron
@@ -366,6 +369,7 @@ Panel {
             dim: root.dim
             urgent: root.urgent
             fontFamily: root.fontFamily
+            onCloseRequested: root.close()
           }
 
           Column {
@@ -570,7 +574,7 @@ Panel {
 
     property real pulse: 1
     SequentialAnimation on pulse {
-      running: tile.hot && root.eyeSeeing && root.opened
+      running: tile.hot && root.eyeSeeing && root.opened && !Style.reduceMotion
       loops: Animation.Infinite
       onRunningChanged: if (!running) tile.pulse = 1
       NumberAnimation { to: 0.45; duration: 640; easing.type: Easing.InOutSine }
@@ -596,8 +600,8 @@ Panel {
       height: parent.height * 0.42
       radius: Style.cornerRadius
       gradient: Gradient {
-        GradientStop { position: 0.0; color: Util.alpha(Color.popups.background, 0) }
-        GradientStop { position: 1.0; color: Util.alpha(Color.popups.background, 0.88) }
+        GradientStop { position: 0.0; color: Util.alpha(Commons.Color.popups.background, 0) }
+        GradientStop { position: 1.0; color: Util.alpha(Commons.Color.popups.background, 0.88) }
       }
     }
 
@@ -610,7 +614,7 @@ Panel {
       width: Math.min(implicitWidth, parent.width - Style.space(22) - stateLabel.implicitWidth)
       textFormat: Text.PlainText
       text: tile.modelData.name
-      color: Color.popups.text
+      color: Commons.Color.popups.text
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
       font.bold: true
@@ -624,7 +628,7 @@ Panel {
       anchors.baseline: nameLabel.baseline
       textFormat: Text.PlainText
       text: !tile.modelData.online ? "OFFLINE" : (tile.muted ? "MUTED" : "")
-      color: Util.alpha(Color.popups.text, 0.7)
+      color: Util.alpha(Commons.Color.popups.text, 0.7)
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       font.bold: true
@@ -638,7 +642,7 @@ Panel {
       anchors.margins: Style.space(8)
       textFormat: Text.PlainText
       text: String(tile.index + 1)
-      color: Util.alpha(Color.popups.text, 0.55)
+      color: Util.alpha(Commons.Color.popups.text, 0.55)
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       font.bold: true
@@ -660,7 +664,7 @@ Panel {
         anchors.centerIn: parent
         textFormat: Text.PlainText
         text: Kinds.describe(tile.detections).toUpperCase()
-        color: Color.popups.background
+        color: Commons.Color.popups.background
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         font.bold: true
@@ -674,7 +678,7 @@ Panel {
       radius: Style.cornerRadius
       borderSpec: tile.hot
         ? Border.flat(root.urgent, Math.max(2, Style.space(2)))
-        : Border.controlSpec("normal", root.foreground, Color.accent)
+        : Border.controlSpec("normal", root.foreground, Commons.Color.accent)
       opacity: tile.hot && root.eyeSeeing ? tile.pulse : 1
     }
 
@@ -687,7 +691,7 @@ Panel {
       radius: Style.cornerRadius
       color: "transparent"
       border.width: Math.max(2, Style.space(2))
-      border.color: Color.accent
+      border.color: Commons.Color.accent
     }
 
     MouseArea {

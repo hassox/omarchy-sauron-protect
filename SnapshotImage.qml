@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Effects
 import qs.Commons
+import qs.Commons as Commons
 
 // A camera still that refreshes without flashing: each new snapshot decodes
 // into the buffer underneath and fades in over the previous frame only once
@@ -11,7 +12,7 @@ Item {
   property string path: ""
   property int seq: 0
   property real radius: Style.cornerRadius
-  property color placeholder: Qt.darker(Color.popups.background, 1.25)
+  property color placeholder: Qt.darker(Commons.Color.popups.background, 1.25)
 
   readonly property string url: path !== "" && seq > 0 ? Util.fileUrl(path) + "?v=" + seq : ""
   property Image front: null
@@ -34,7 +35,7 @@ Item {
     id: fadeIn
     property: "opacity"
     to: 1
-    duration: 220
+    duration: Style.duration(220)
     easing.type: Easing.OutCubic
   }
 

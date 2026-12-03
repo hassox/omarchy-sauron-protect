@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Shapes
 import qs.Commons
+import qs.Commons as Commons
 
 // The Eye of Sauron atop Barad-dûr, drawn natively so it stays crisp in a
 // 16px bar slot. The tower takes the theme colour; the eye is always fire
@@ -10,7 +11,7 @@ Item {
   id: root
 
   property real iconSize: Style.font.icon
-  property color color: Color.foreground
+  property color color: Commons.Color.foreground
   property real openness: 1
   property bool wary: false
   property bool seeing: false
@@ -25,23 +26,23 @@ Item {
   implicitHeight: iconSize
 
   property real lid: openness
-  Behavior on lid { NumberAnimation { duration: 360; easing.type: Easing.InOutCubic } }
+  Behavior on lid { NumberAnimation { duration: Style.duration(360); easing.type: Easing.InOutCubic } }
 
   property real dilation: wary ? 1 : 0
-  Behavior on dilation { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
+  Behavior on dilation { NumberAnimation { duration: Style.duration(420); easing.type: Easing.OutCubic } }
 
   // Two unsynchronised drifts keep the flames from looking like a metronome.
   property real flame: 0
   property real drift: 0
   SequentialAnimation on flame {
-    running: root.seeing
+    running: root.seeing && !Style.reduceMotion
     loops: Animation.Infinite
     onRunningChanged: if (!running) root.flame = 0
     NumberAnimation { to: 1; duration: 540; easing.type: Easing.InOutSine }
     NumberAnimation { to: 0.2; duration: 760; easing.type: Easing.InOutSine }
   }
   SequentialAnimation on drift {
-    running: root.seeing
+    running: root.seeing && !Style.reduceMotion
     loops: Animation.Infinite
     onRunningChanged: if (!running) root.drift = 0
     NumberAnimation { to: 1; duration: 1300; easing.type: Easing.InOutSine }
