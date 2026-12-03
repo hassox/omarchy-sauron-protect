@@ -24,7 +24,7 @@ Column {
   readonly property bool found: probe !== null && probe.ok && probe.host === hostField.text.trim()
   readonly property var cert: found ? probe.cert : null
   property bool trusted: false
-  readonly property bool ready: found && (cert === null || trusted)
+  readonly property bool ready: found && cert !== null && trusted
   readonly property bool hasKey: loaded !== null && loaded.hasKey && loaded.configured
     && loaded.host === hostField.text.trim()
   property bool liveOn: false
@@ -77,7 +77,7 @@ Column {
 
   onLoadedChanged: reset()
   // A certificate we already trust needs no second confirmation.
-  onProbeChanged: if (found && cert && loaded && loaded.pin === cert.sha256 && !probe.changed) trusted = true
+  onProbeChanged: if (found && cert && !probe.changed && ((cert.trusted && probe.console) || (loaded && loaded.pin === cert.sha256))) trusted = true
 
   component Hint: Text {
     width: parent ? parent.width : 0
@@ -142,13 +142,12 @@ Column {
   Hint {
     visible: form.found
     text: !form.found ? "" : (form.probe.console ? "UniFi console found" : String(form.probe.message || ""))
-      + (form.probe.plain ? " · plain http has no TLS: for testing only" : "")
-      + (form.found && form.cert === null && !form.probe.plain ? " · certificate trusted" : "")
+      + (form.cert && form.cert.trusted && !form.probe.changed ? " · certificate trusted and pinned (" + form.cert.short + ")" : "")
   }
 
   // ---------- Certificate ----------
   Column {
-    visible: form.cert !== null
+    visible: form.cert !== null && (!(form.cert.trusted && form.probe.console) || form.probe.changed)
     width: parent.width
     spacing: Style.spacing.md
 
@@ -161,7 +160,8 @@ Column {
       width: parent.width
       textFormat: Text.PlainText
       text: form.cert
-        ? "Certificate SHA256 " + form.cert.short + " (" + (form.cert.selfSigned ? "self-signed" : "not publicly trusted")
+        ? "Certificate SHA256 " + form.cert.short + " ("
+          + (form.cert.trusted ? "publicly trusted" : (form.cert.selfSigned ? "self-signed" : "not publicly trusted"))
           + (form.cert.cn ? ", CN=" + form.cert.cn : "") + ")"
         : ""
       color: form.foreground
@@ -233,7 +233,7 @@ Column {
       placeholderText: "Optional, e.g. unifi.tail1234.ts.net"
     }
 
-    Hint { text: "Tried in order when the console doesn't answer at its address, e.g. away from home over Tailscale. Comma-separated." }
+    Hint { text: "Tried in order when the console doesn't answer at its address, e.g. away from home over Tailscale. Comma-separated. Each address must be reachable now so Sauron can verify its certificate." }
     Problem { visible: form.errorField === "fallbacks"; text: form.errorText }
   }
 

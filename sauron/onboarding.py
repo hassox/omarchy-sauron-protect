@@ -43,18 +43,24 @@ async def describe_certificate(der: bytes) -> tuple[str | None, bool]:
     return common_name, bool(subject) and subject == issuer
 
 
-async def find_console(host: str) -> tuple[int, bytes | None, bool]:
-    """(status of an unauthenticated meta/info, the leaf to pin if the certificate isn't publicly
-    trusted, whether the address is plain http)."""
+async def find_console(host: str) -> tuple[int, bytes, bool]:
+    """(status of an unauthenticated meta/info, the leaf DER to pin, whether the chain is publicly
+    trusted)."""
     trusted = protect.Protect(_probe_config(host, None), host)
     try:
-        return await trusted.probe(), None, trusted.scheme == "http"
+        status = await trusted.probe()
+        leaf = trusted.http.peer_leaf
+        if not leaf:
+            raise net.TransportError("console presented no certificate")
+        return status, leaf, True
     except net.Rejection as err:
         if err.kind != "untrusted":
             raise
         leaf = err.leaf
     finally:
         await trusted.close()
+    if not leaf:
+        raise net.TransportError("console presented no certificate")
     pinned = protect.Protect(_probe_config(host, net.sha256(leaf)), host)
     try:
         return await pinned.probe(), leaf, False
@@ -63,14 +69,18 @@ async def find_console(host: str) -> tuple[int, bytes | None, bool]:
 
 
 async def reach(probe: Config, address: str) -> str:
-    """Whether a fallback address leads to the same console: console, silent, different,
+    """Whether a fallback address leads to the same pinned console: console, silent, different,
     untrusted, or the error."""
+    if probe.pin is None:
+        return "requires a pinned certificate"
     try:
         client = protect.Protect(probe, address)
     except ValueError as err:
         return str(err)
     try:
-        await client.probe()
+        status = await client.probe()
+        if status != 401:
+            return f"answered HTTP {status}; it doesn't look like a UniFi console"
         return "console"
     except net.Rejection as err:
         return "different" if err.kind == "mismatch" else "untrusted"
@@ -138,21 +148,28 @@ class Onboarding:
         except ValueError as err:
             return {"ok": False, "field": "host", "message": str(err)}
         try:
-            status, leaf, plain = await find_console(host)
+            status, leaf, trusted = await find_console(host)
         except net.TransportError as err:
             return {"ok": False, "field": "host", "message": f"Cannot reach {host}: {err}"}
-        reply = {"ok": True, "host": host, "console": status == 401, "status": status,
-                 "plain": plain, "cert": None, "changed": False}
+        digest = net.sha256(leaf)
+        common_name, self_signed = await describe_certificate(leaf)
+        old = net.parse_fingerprint(self._settings().cert_sha256)
+        reply = {
+            "ok": True,
+            "host": host,
+            "console": status == 401,
+            "status": status,
+            "cert": {
+                "sha256": net.fingerprint_text(digest),
+                "short": net.fingerprint_short(digest),
+                "selfSigned": self_signed,
+                "cn": common_name,
+                "trusted": trusted,
+            },
+            "changed": old is not None and old != digest,
+        }
         if status != 401:
             reply["message"] = f"{host} answered HTTP {status}; it doesn't look like a UniFi console"
-        if leaf is not None:
-            digest = net.sha256(leaf)
-            common_name, self_signed = await describe_certificate(leaf)
-            old = net.parse_fingerprint(self._settings().cert_sha256)
-            reply["cert"] = {"sha256": net.fingerprint_text(digest),
-                             "short": net.fingerprint_short(digest),
-                             "selfSigned": self_signed, "cn": common_name}
-            reply["changed"] = old is not None and old != digest
         return reply
 
     async def save(self, command: dict) -> dict:
@@ -160,12 +177,12 @@ class Onboarding:
         host = config_mod.address(str(command.get("host", "")))
         pin_text = str(command.get("pin") or "")
         pin = net.parse_fingerprint(pin_text) if pin_text else None
-        if pin_text and pin is None:
-            return {"ok": False, "field": "host", "message": "Find the console again"}
+        if pin is None:
+            return {"ok": False, "field": "host", "message": "Find the console again to pin its certificate"}
         api_key = str(command.get("apiKey") or "").strip()
         same_console = config_mod.address(settings.host) == host
         candidate = replace(settings, host=host,
-                            cert_sha256=net.fingerprint_text(pin) if pin else "", fallback_hosts=[])
+                            cert_sha256=net.fingerprint_text(pin), fallback_hosts=[])
         if api_key:
             candidate = config_mod.with_key(candidate, api_key)
         elif not same_console or not (settings.api_key.strip() or settings.api_key_command.strip()):
@@ -190,7 +207,6 @@ class Onboarding:
             return {"ok": False, "field": "host", "message": f"{host}: {protect.outcome(err)}"}
 
         try:
-            # Other addresses: each must reach this same console, or be silent for now.
             fallbacks: list[str] = []
             for raw in command.get("fallbacks") or []:
                 address = config_mod.address(str(raw))
@@ -199,10 +215,13 @@ class Onboarding:
             probe = _probe_config(host, pin)
             results = await asyncio.gather(*(reach(probe, a) for a in fallbacks))
             for address, result in zip(fallbacks, results):
-                if result in ("console", "silent"):
+                if result == "console":
                     continue
-                reason = {"different": "is a different machine",
-                          "untrusted": "has an untrusted certificate"}.get(result, result)
+                reason = {
+                    "different": "is a different machine",
+                    "untrusted": "has an untrusted certificate",
+                    "silent": "could not be reached; make sure it is reachable to verify its certificate",
+                }.get(result, result)
                 return {"ok": False, "field": "fallbacks", "message": f"{address} {reason}"}
             candidate.fallback_hosts = fallbacks
 

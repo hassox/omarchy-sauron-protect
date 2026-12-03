@@ -8,8 +8,8 @@ history, event thumbnails). The API key is `mock`; the UniFi OS user is `sauron`
 
     python3 tools/mock_protect.py [--port 7447] [--tls] [--interval 20] [--scenes DIR]
 
-Point sauron at `http://127.0.0.1:7447` (or `127.0.0.1:7447` with --tls, which prints the
-certificate to trust). `curl -X POST 'http://127.0.0.1:7447/mock/trigger?camera=Driveway&kind=person'`
+Point sauron at `127.0.0.1:7447` with `--tls` (which prints the certificate to trust; sauron requires
+HTTPS). `curl -sk -X POST 'https://127.0.0.1:7447/mock/trigger?camera=Driveway&kind=person'`
 fires a detection. The livestream sends placeholder frames, not real video.
 """
 

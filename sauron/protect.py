@@ -116,6 +116,10 @@ class Protect:
         self.endpoint = net.Endpoint.of(self.base)
         self.console_id = config_mod.console_id(config.host)
         self.fallback = address != config.host
+        if self.scheme != "https":
+            raise ValueError("host URL must use https://")
+        if self.fallback and config.pin is None:
+            raise ValueError("fallback address requires a pinned certificate (`cert_sha256`)")
         self.http = net.HttpClient(self.endpoint, config.pin, CONNECT_TIMEOUT)
 
     @property
@@ -124,8 +128,6 @@ class Protect:
 
     @property
     def security(self) -> str:
-        if self.scheme == "http":
-            return "no TLS"
         return "certificate pinned" if self.config.pin else "certificate trusted"
 
     @property
@@ -201,8 +203,7 @@ class Protect:
         raise BadResponse(f"console returned no {quality} stream")
 
     async def subscribe(self, topic: str) -> net.WebSocket:
-        scheme = "wss" if self.scheme == "https" else "ws"
-        url = f"{scheme}://{self.endpoint.authority}{self.api_path}/v1/subscribe/{topic}"
+        url = f"wss://{self.endpoint.authority}{self.api_path}/v1/subscribe/{topic}"
         try:
             return await net.WebSocket.connect(url, self.config.pin, self._key_header())
         except net.WsHttpError as err:

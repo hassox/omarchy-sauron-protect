@@ -108,12 +108,12 @@ def address(text: str) -> str:
 
 
 def base_url(host: str) -> str:
-    """`https://<host>/proxy/protect/integration`, or a given http(s) URL (path defaulting to the
+    """`https://<host>/proxy/protect/integration`, or a given https URL (path defaulting to the
     API path)."""
     explicit = "://" in host
     parts = urlsplit(host if explicit else f"https://{host}")
-    if parts.scheme not in ("http", "https"):
-        raise ValueError("host URL must be http:// or https://")
+    if parts.scheme != "https":
+        raise ValueError("host URL must use https://")
     try:
         parts.port  # noqa: B018  (raises on a bad port)
     except ValueError as err:
@@ -169,6 +169,8 @@ async def validate(settings: Settings) -> Config:
         pin = net.parse_fingerprint(settings.cert_sha256)
         if pin is None:
             raise Invalid("`cert_sha256` must be a SHA-256 fingerprint (64 hex digits)")
+    if fallbacks and pin is None:
+        raise Invalid("`cert_sha256` is required when `fallback_hosts` is set")
     if settings.live_quality not in QUALITIES:
         raise Invalid(f"`live_quality` must be high, medium or low, not {settings.live_quality!r}")
     if not settings.player or not settings.player[0]:
@@ -242,13 +244,12 @@ def render(settings: Settings) -> str:
     key_command = f"api_key_command = {_string(command)}" if command else '# api_key_command = ""'
     return f"""\
 # Written by the Sauron panel; edit it by hand if you like.
-# UniFi console address: IP or hostname (https assumed). Also its identity for the keyring.
-# A full URL (http://host:port) is for testing only: plain http has no TLS.
+# UniFi console address: IP or hostname (https required). Also its identity for the keyring.
 host = {_string(address(settings.host))}
 # Other addresses of the same console, tried in order after host, e.g. ["100.101.102.103", "unifi.tail1234.ts.net"]
 fallback_hosts = {_array(fallbacks)}
 # SHA-256 of the console's certificate as openssl prints it; the panel fills it in.
-# Only that certificate is accepted, at every address. Empty = require a publicly trusted certificate.
+# Only that certificate is accepted, at every address. Required when fallback_hosts is set.
 cert_sha256 = {_string(cert)}
 # Protect > Settings > Control Plane > Integrations > Create API key
 api_key = {_string(settings.api_key.strip())}

@@ -51,9 +51,9 @@ If you turned on the [event log](#event-log-and-history), delete that file too. 
 
 Click the eye. Until Sauron is connected, the panel opens on its connect form:
 
-1. **Your console's address.** It suggests your network's gateway, which is usually the console. Click **Find**. If the console's certificate isn't from a public authority (most aren't), Sauron shows its fingerprint; turn on **Trust this console** (see [Away from home](#away-from-home)).
+1. **Your console's address.** It suggests your network's gateway, which is usually the console. Click **Find**. Sauron always connects over HTTPS and pins the console's certificate (even when publicly trusted). If the certificate isn't from a public authority (most aren't), Sauron shows its fingerprint; turn on **Trust this console** (see [Away from home](#away-from-home)).
 2. **A Protect API key.** Create one in UniFi Protect under **Settings › Control Plane › Integrations › Create API Key**.
-3. **Other addresses (optional).** How the console can be reached when you're not at home, such as its Tailscale name.
+3. **Other addresses (optional).** How the console can be reached when you're not at home, such as its Tailscale name. Each address must be reachable during setup so Sauron can verify it presents the same certificate.
 4. **Instant live video (optional).** See below.
 
 Click **Save**. Sauron checks everything against your console first (the key, each other address, the instant-live login) and saves only when it all works. The eye opens a few seconds later.
@@ -82,7 +82,7 @@ Sauron needs to reach your console, so away from home it needs a way back to you
 
 Without either, the eye shows **Can't reach your console**. It reconnects on its own within a few seconds of your network changing or a VPN connecting, or you can click **Retry**. Detections that happen while you're disconnected aren't recorded, because Protect keeps no history for Sauron to fetch.
 
-**Your credentials only go to your console.** During setup, Sauron records your console's certificate. From then on it won't talk to anything that presents a different certificate: a café router that happens to use the same address as your console gets a failed connection, never your API key or password. If your console's certificate ever changes, open **Console settings** from home and trust the new one.
+**Your credentials only go to your console over HTTPS.** Plain `http://` is not supported. During setup, Sauron records your console's certificate SHA-256 fingerprint—even when it comes from a public authority—and verifies every fallback address against that same certificate before saving. From then on it won't talk to anything that presents a different certificate: a café router that happens to use the same address as your console gets a failed connection, never your API key or password. If your console's certificate ever changes, open **Console settings** from home and trust the new one.
 
 ## Use
 
@@ -237,7 +237,7 @@ player = ["mpv", "--profile=low-latency", "--untimed", "--no-cache", "--force-wi
 
 Sauron hands `mpv` the camera's stream address on stdin, so the access token in it never appears in the process list. A different `player` gets the address as a command-line argument, which other users on the machine can read while it runs.
 
-If your console has a certificate from a public authority (for example on your own domain), leave `cert_sha256` out and Sauron verifies it normally.
+Setup always pins `cert_sha256` (including for certificates from a public authority). If you edit `config.toml` by hand for a single host with a publicly trusted certificate, you may leave `cert_sha256` empty, but `fallback_hosts` always requires `cert_sha256`.
 
 ## Troubleshooting
 
@@ -274,11 +274,11 @@ python3 -m unittest discover -s tests -t .
 They include end-to-end runs of the daemon against `tools/mock_protect.py`, a fake Protect console served over real TLS. You can also run it by hand. It has five cameras, snapshots, detections, a UniFi login and placeholder livestream frames. Its API key is `mock`, and its service account is `sauron` with password `mock`.
 
 ```bash
-python3 tools/mock_protect.py --port 7447 --interval 20 --scenes path/to/photos
-curl -X POST 'http://127.0.0.1:7447/mock/trigger?camera=Driveway&kind=person'
+python3 tools/mock_protect.py --tls --port 7447 --interval 20 --scenes path/to/photos
+curl -sk -X POST 'https://127.0.0.1:7447/mock/trigger?camera=Driveway&kind=person'
 ```
 
-- **Connect to it** from the connect form, using the address `http://127.0.0.1:7447` (or `127.0.0.1:7447` with `--tls`).
+- **Connect to it** from the connect form, using the address `127.0.0.1:7447`, and trust the printed self-signed certificate.
 - **Real-looking cameras:** `--scenes` shows `front-door.jpg`, `driveway.jpg`, `backyard.jpg`, `garage.jpg`, and `side-gate.jpg` from that folder instead of a blank picture.
 - **After editing QML,** the shell reloads the plugin on its own; after editing Python, run `omarchy-shell sauron restart`.
 

@@ -74,7 +74,7 @@ def parse_fingerprint(text: str) -> bytes | None:
 
 @dataclass(frozen=True)
 class Endpoint:
-    """Where to connect: `https` or `http`, host and port."""
+    """Where to connect: `https`, host and port."""
 
     scheme: str
     host: str
@@ -83,18 +83,17 @@ class Endpoint:
     @classmethod
     def of(cls, url: str) -> Endpoint:
         parts = urlsplit(url)
-        scheme = {"wss": "https", "ws": "http"}.get(parts.scheme, parts.scheme)
-        if scheme not in ("https", "http") or not parts.hostname:
-            raise ValueError(f"unsupported URL {url!r}")
-        port = parts.port or (443 if scheme == "https" else 80)
+        scheme = "https" if parts.scheme == "wss" else parts.scheme
+        if scheme != "https" or not parts.hostname:
+            raise ValueError(f"unsupported URL {url!r}: only https:// and wss:// are supported")
+        port = parts.port or 443
         return cls(scheme, parts.hostname, port)
 
     @property
     def authority(self) -> str:
         """`host[:port]` as it goes in a Host header."""
         host = f"[{self.host}]" if ":" in self.host else self.host
-        default = 443 if self.scheme == "https" else 80
-        return host if self.port == default else f"{host}:{self.port}"
+        return host if self.port == 443 else f"{host}:{self.port}"
 
 
 def _context(verify: bool) -> ssl.SSLContext:
@@ -167,10 +166,10 @@ async def _close(writer: asyncio.StreamWriter) -> None:
 
 
 async def open_stream(endpoint: Endpoint, pin: bytes | None, timeout: float):
-    """A connection to `endpoint` whose certificate is the pinned one, or is publicly trusted
+    """A TLS connection to `endpoint` whose certificate is the pinned one, or is publicly trusted
     when there is no pin. Raises `Rejection` (carrying the leaf) before anything is written."""
-    if endpoint.scheme == "http":
-        return await _connect(endpoint, None, timeout)
+    if endpoint.scheme != "https":
+        raise ValueError(f"unsupported scheme {endpoint.scheme!r}: TLS is required")
     if pin is not None:
         reader, writer = await _connect(endpoint, _PINNED, timeout)
         leaf = writer.get_extra_info("ssl_object").getpeercert(binary_form=True) or b""
@@ -179,9 +178,15 @@ async def open_stream(endpoint: Endpoint, pin: bytes | None, timeout: float):
             raise Rejection("mismatch", leaf)
         return reader, writer
     try:
-        return await _connect(endpoint, _trusted(), timeout)
+        reader, writer = await _connect(endpoint, _trusted(), timeout)
     except ssl.SSLCertVerificationError as err:
         reason = err.verify_message or str(err)
+    else:
+        leaf = writer.get_extra_info("ssl_object").getpeercert(binary_form=True) or b""
+        if not leaf:
+            await _close(writer)
+            raise TransportError("console presented no certificate")
+        return reader, writer
     leaf = await _leaf_of(endpoint, timeout)
     raise Rejection("untrusted", leaf, reason)
 
@@ -223,6 +228,7 @@ class HttpClient:
         self.endpoint = endpoint
         self.pin = pin
         self.connect_timeout = connect_timeout
+        self.peer_leaf: bytes | None = None
         self._idle: list[_Conn] = []
         self._permits = asyncio.Semaphore(POOL_SIZE)
 
@@ -245,6 +251,8 @@ class HttpClient:
         conn, reused = self._take()
         if conn is None:
             reader, writer = await open_stream(self.endpoint, self.pin, self.connect_timeout)
+            ssl_object = writer.get_extra_info("ssl_object")
+            self.peer_leaf = ssl_object.getpeercert(binary_form=True) or b"" if ssl_object else None
             conn = _Conn(reader, writer)
         try:
             response = await self._exchange(conn, method, target, headers, body)
