@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "sauron",
   "name": "Sauron for UniFi Protect",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "author": "Daniel Neighman",
   "license": "MIT",
   "description": "The Eye of Sauron: UniFi Protect detections, a live camera grid, and one-click live feeds in the Omarchy bar.",

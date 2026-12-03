@@ -138,6 +138,8 @@ class PrivateApi:
     """Private-API client for one console and service account, on the active address."""
 
     def __init__(self, protect: Protect, username: str, password: str):
+        if protect.scheme != "https":
+            raise ValueError("private API requires https://")
         self.protect = protect
         self.host = protect.console_id
         self.username = username
@@ -285,15 +287,14 @@ class PrivateApi:
         try:
             url = json.loads(response.body)["url"]
             parts = urlsplit(url)
-            if parts.scheme not in ("wss", "ws") or not parts.hostname:
+            if parts.scheme != "wss" or not parts.hostname:
                 raise ValueError
         except (ValueError, KeyError, TypeError):
             raise RuntimeError(f"{LIVESTREAM_PATH}: unexpected response") from None
         # The minted URL may name an internal host; the active address is what we checked.
         netloc = self.protect.endpoint.authority if parts.port is None else (
             f"{self.protect.hostname}:{parts.port}")
-        scheme = "wss" if self.protect.scheme == "https" else "ws"
-        return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
+        return urlunsplit(("wss", netloc, parts.path, parts.query, ""))
 
     async def events(self, start: int, end: int, limit: int) -> bytes:
         """Up to `limit` events (a JSON array) that started in `[start, end]`, oldest first."""

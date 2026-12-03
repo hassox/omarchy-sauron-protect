@@ -51,6 +51,17 @@ class ProtectTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.failure, "untrusted")
         self.assertEqual(self.mock.seen, [])
 
+    async def test_unpinned_fallback_is_refused_without_connecting(self):
+        fallback = f"127.0.0.1:{self.mock.port}"
+        cfg = config(self.mock, host="127.0.0.1:1", fallback_hosts=(fallback,), pin=None)
+        with self.assertRaisesRegex(ValueError, "pinned certificate"):
+            protect.Protect(cfg, fallback)
+        with self.assertRaises(protect.ConnectError) as caught:
+            await protect.connect(cfg)
+        self.assertEqual(caught.exception.failure, "offline")
+        self.assertIn("pinned certificate", str(caught.exception))
+        self.assertEqual(self.mock.seen, [])
+
     async def test_stream_url_is_created_and_pointed_at_the_console(self):
         client, _ = await protect.connect(config(self.mock, live_quality="medium"))
         url = await client.stream_url("cam-back", "medium")

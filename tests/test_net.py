@@ -92,6 +92,13 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
             await client.request("GET", "/")
         self.assertNotIsInstance(caught.exception, net.Rejection)
 
+    async def test_plain_http_and_ws_are_refused(self):
+        for url in ("http://127.0.0.1:8080/x", "ws://127.0.0.1:8080/x"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                net.Endpoint.of(url)
+        with self.assertRaises(ValueError):
+            await net.open_stream(net.Endpoint("http", "127.0.0.1", self.mock.port), None, 1)
+
 
 class PinMismatchTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

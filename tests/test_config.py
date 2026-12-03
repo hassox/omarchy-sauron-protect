@@ -55,8 +55,11 @@ class ValidateTest(unittest.IsolatedAsyncioTestCase):
             (dict(live_quality="ultra"), "`live_quality`"),
             (dict(player=[]), "`player`"),
             (dict(player=["", "--flag"]), "`player`"),
-            (dict(fallback_hosts=["ftp://198.51.100.7"]), "http://"),
-            (dict(host="ftp://192.0.2.10"), "http://"),
+            (dict(fallback_hosts=["ftp://198.51.100.7"]), "https://"),
+            (dict(fallback_hosts=["http://198.51.100.7"]), "https://"),
+            (dict(fallback_hosts=["198.51.100.7"]), "`cert_sha256` is required"),
+            (dict(host="ftp://192.0.2.10"), "https://"),
+            (dict(host="http://192.0.2.10"), "https://"),
         ]
         for fields, needle in cases:
             with self.subTest(fields=fields):
@@ -151,14 +154,12 @@ class AddressTest(unittest.TestCase):
         self.assertEqual(config.base_url("192.0.2.10"), "https://192.0.2.10/proxy/protect/integration")
         self.assertEqual(config.base_url("unifi.example:8443"),
                          "https://unifi.example:8443/proxy/protect/integration")
-        # An explicit URL keeps its scheme, port and any path.
-        self.assertEqual(config.base_url("http://192.0.2.10:8080"),
-                         "http://192.0.2.10:8080/proxy/protect/integration")
         self.assertEqual(config.base_url("https://192.0.2.10/custom/api"), "https://192.0.2.10/custom/api")
 
-    def test_base_url_rejects_other_schemes_and_garbage(self):
-        with self.assertRaisesRegex(ValueError, "http:// or https://"):
-            config.base_url("ftp://192.0.2.10")
+    def test_base_url_rejects_plain_http_other_schemes_and_garbage(self):
+        for bad in ("http://192.0.2.10:8080", "ftp://192.0.2.10"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "https://"):
+                config.base_url(bad)
         with self.assertRaisesRegex(ValueError, "invalid host"):
             config.base_url("not a host")
 
