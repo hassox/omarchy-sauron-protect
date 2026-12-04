@@ -67,6 +67,31 @@ class DemuxTest(unittest.TestCase):
         out = demux([frame(INIT, b"INIT"), garbage, segment("1")])
         self.assertEqual(out, b"INITmoof1mdat1video1audio1")
 
+    def test_rejects_frame_exceeding_max_segment_on_header(self):
+        demuxer = live.Demux(max_segment=16)
+        demuxer.push(frame(INIT, b"INIT") + frame(BEGIN, b"") + frame(MOOF, b"head"))
+        oversized_header = bytes([VIDEO]) + (17).to_bytes(3, "big") + b"ab"
+        with self.assertRaisesRegex(ValueError, "livestream frame exceeds 16 bytes"):
+            demuxer.push(oversized_header)
+        self.assertEqual(demuxer.pending, bytearray())
+        self.assertTrue(all(len(part) == 0 for part in demuxer.parts))
+
+    def test_rejects_assembled_segment_exceeding_max_segment(self):
+        demuxer = live.Demux(max_segment=12)
+        self.assertEqual(demuxer.push(frame(INIT, b"INIT")), b"INIT")
+        ok = frame(BEGIN, b"") + frame(MOOF, b"123456") + frame(VIDEO, b"abcdef") + frame(END, b"")
+        self.assertEqual(demuxer.push(ok + ok), b"123456abcdef123456abcdef")
+        demuxer.push(frame(BEGIN, b"") + frame(MOOF, b"123456") + frame(MDAT, b"abcdef"))
+        with self.assertRaisesRegex(ValueError, "livestream segment exceeds 12 bytes"):
+            demuxer.push(frame(VIDEO, b"!"))
+        self.assertEqual(demuxer.pending, bytearray())
+        self.assertTrue(all(len(part) == 0 for part in demuxer.parts))
+
+    def test_rejects_non_positive_max_segment(self):
+        for bad in (0, -1, True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                live.Demux(max_segment=bad)
+
 
 URL = "rtsps://192.0.2.10:7441/aBcToKeN123"
 TLS_ARGS = (
@@ -248,6 +273,89 @@ class RtspsTlsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.connections, 1)
         self.assertIn(b"OPTIONS rtsps://127.0.0.1:", bytes(self.received))
         self.assertIn(b"/real-mpv-tok RTSP/1.0", bytes(self.received))
+
+
+class InstantLiveLimitTest(unittest.IsolatedAsyncioTestCase):
+    async def _run_instant(self, frames: list[bytes], max_message: int, max_segment: int):
+        from websockets.http11 import Request as WsRequest
+        from websockets.server import ServerProtocol
+
+        hold = asyncio.Event()
+        spawned = asyncio.Event()
+
+        async def serve(reader, writer):
+            protocol = ServerProtocol()
+            try:
+                head = await reader.read(4096)
+                protocol.receive_data(head)
+                request = next(e for e in protocol.events_received() if isinstance(e, WsRequest))
+                protocol.send_response(protocol.accept(request))
+                for chunk in protocol.data_to_send():
+                    if chunk:
+                        writer.write(chunk)
+                await writer.drain()
+                await spawned.wait()
+                for raw in frames:
+                    writer.write(raw)
+                await writer.drain()
+                await hold.wait()
+            except (ConnectionError, OSError, StopIteration):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=support.server_tls())
+        port = server.sockets[0].getsockname()[1]
+        url = f"wss://127.0.0.1:{port}/ws/livestream"
+        exited = asyncio.Event()
+        player = mock.MagicMock(pid=4321)
+        player.stdin = mock.MagicMock()
+        player.stdin.drain = mock.AsyncMock()
+        player.kill.side_effect = exited.set
+        player.wait = mock.AsyncMock(side_effect=exited.wait)
+
+        async def fake_spawn(*_args, **_kwargs):
+            spawned.set()
+            return player
+
+        cfg = Config(host="127.0.0.1", fallback_hosts=(), pin=support.pin(), api_key="mock", username="sauron")
+        client = mock.MagicMock(console_id="127.0.0.1", scheme="https")
+        camera = protect.Camera("cam-1", name="Driveway")
+        try:
+            with (
+                mock.patch.object(live, "LIVESTREAM_MAX_MESSAGE", max_message),
+                mock.patch.object(live, "LIVESTREAM_MAX_SEGMENT", max_segment),
+                mock.patch.object(live.keyring, "lookup", mock.AsyncMock(return_value="pw")),
+                mock.patch.object(live.private_api.PrivateApi, "livestream_url", mock.AsyncMock(return_value=url)),
+                mock.patch.object(live, "spawn_player", fake_spawn),
+                mock.patch.object(live, "_focus_when_mapped", mock.AsyncMock()),
+            ):
+                await asyncio.wait_for(live.instant(cfg, client, camera, "Sauron · Driveway"), 3)
+        finally:
+            self.last_player = player
+            spawned.set()
+            hold.set()
+            server.close()
+            await server.wait_closed()
+
+    async def test_instant_fails_and_kills_player_on_oversized_websocket_frame(self):
+        from websockets.frames import Frame, Opcode
+
+        raw = Frame(Opcode.BINARY, b"x" * 65, fin=True).serialize(mask=False)
+        with self.assertRaisesRegex(live.net.TransportError, "websocket protocol error"):
+            await self._run_instant([raw], max_message=64, max_segment=128)
+        self.last_player.kill.assert_called_once()
+
+    async def test_instant_fails_and_kills_player_on_oversized_segment(self):
+        from websockets.frames import Frame, Opcode
+
+        chunks = [
+            Frame(Opcode.BINARY, frame(BEGIN, b"") + frame(VIDEO, b"a" * 16), fin=True).serialize(mask=False),
+            Frame(Opcode.BINARY, frame(VIDEO, b"b" * 17), fin=True).serialize(mask=False),
+        ]
+        with self.assertRaisesRegex(ValueError, "livestream segment exceeds 32 bytes"):
+            await self._run_instant(chunks, max_message=1024, max_segment=32)
+        self.last_player.kill.assert_called_once()
 
 
 if __name__ == "__main__":

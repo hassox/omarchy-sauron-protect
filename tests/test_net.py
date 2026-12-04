@@ -158,6 +158,80 @@ class WebSocketTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(net.TransportError):
             await asyncio.wait_for(socket.recv(), 2)
 
+    async def test_rejects_unbounded_or_non_positive_max_size(self):
+        for bad in (None, 0, -1, True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                await net.WebSocket.connect(self.url, support.pin(), max_size=bad)
+
+    async def _raw_ws_server(self):
+        from websockets.http11 import Request as WsRequest
+        from websockets.server import ServerProtocol
+
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+        async def serve(reader, writer):
+            protocol = ServerProtocol()
+            try:
+                head = await reader.read(4096)
+                protocol.receive_data(head)
+                request = next(e for e in protocol.events_received() if isinstance(e, WsRequest))
+                protocol.send_response(protocol.accept(request))
+                for chunk in protocol.data_to_send():
+                    if chunk:
+                        writer.write(chunk)
+                await writer.drain()
+                while (raw := await queue.get()) is not None:
+                    writer.write(raw)
+                    await writer.drain()
+            except (ConnectionError, OSError, StopIteration):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=support.server_tls())
+        port = server.sockets[0].getsockname()[1]
+
+        async def stop():
+            await queue.put(None)
+            server.close()
+            await server.wait_closed()
+
+        return f"wss://127.0.0.1:{port}/ws", queue.put, stop
+
+    async def test_rejects_oversized_single_frame_without_waiting_for_peer_close(self):
+        from websockets.frames import Frame, Opcode
+
+        url, send, stop = await self._raw_ws_server()
+        try:
+            socket = await net.WebSocket.connect(url, support.pin(), max_size=64)
+            await send(Frame(Opcode.BINARY, b"x" * 65, fin=True).serialize(mask=False))
+            with self.assertRaisesRegex(net.TransportError, "websocket protocol error"):
+                await asyncio.wait_for(socket.recv(), 2)
+        finally:
+            await stop()
+
+    async def test_rejects_oversized_fragmented_message_and_accepts_bounded_ones(self):
+        from websockets.frames import Frame, Opcode
+
+        url, send, stop = await self._raw_ws_server()
+        try:
+            socket = await net.WebSocket.connect(url, support.pin(), max_size=4)
+            await send(b"".join([
+                Frame(Opcode.BINARY, b"ab", fin=False).serialize(mask=False),
+                Frame(Opcode.CONT, b"", fin=False).serialize(mask=False),
+                Frame(Opcode.CONT, b"cd", fin=True).serialize(mask=False),
+            ]))
+            self.assertEqual(await asyncio.wait_for(socket.recv(), 2), b"abcd")
+            await send(b"".join([
+                Frame(Opcode.BINARY, b"123", fin=False).serialize(mask=False),
+                Frame(Opcode.CONT, b"", fin=False).serialize(mask=False),
+                Frame(Opcode.CONT, b"45", fin=True).serialize(mask=False),
+            ]))
+            with self.assertRaisesRegex(net.TransportError, "websocket protocol error"):
+                await asyncio.wait_for(socket.recv(), 2)
+        finally:
+            await stop()
+
 
 if __name__ == "__main__":
     unittest.main()
