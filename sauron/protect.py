@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from . import config as config_mod
 from . import net
@@ -188,12 +188,12 @@ class Protect:
 
     async def snapshot(self, camera: str, high_quality: bool = False) -> bytes:
         flag = "true" if high_quality else "false"
-        return await self._request("GET", f"/v1/cameras/{camera}/snapshot?highQuality={flag}",
+        return await self._request("GET", f"/v1/cameras/{quote(camera, safe='')}/snapshot?highQuality={flag}",
                                    timeout=SNAPSHOT_TIMEOUT)
 
     async def stream_url(self, camera: str, quality: str) -> str:
         """The validated RTSPS URL for `quality`, creating the stream when it doesn't exist yet."""
-        path = f"/v1/cameras/{camera}/rtsps-stream"
+        path = f"/v1/cameras/{quote(camera, safe='')}/rtsps-stream"
         streams = await self._json(path)
         raw = streams.get(quality) if isinstance(streams, dict) else None
         if not isinstance(raw, str):

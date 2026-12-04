@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from collections import OrderedDict
+from pathlib import Path
 
 # Notification ids remembered for in-place replacement.
 REMEMBERED_IDS = 64
@@ -34,11 +35,27 @@ def local_hms(ms: int) -> str:
 
 
 class Notifier:
-    def __init__(self, live_argv: list[str]):
+    def __init__(self, live_argv: list[str], image_dir: Path | None = None):
         # Clicking a notification runs `<live_argv> <camera id>` (Omarchy's exec-argv hint).
         self.live_argv = live_argv
+        self.image_dir = image_dir
         self._ids: OrderedDict[str, int] = OrderedDict()
         self._lock = asyncio.Lock()
+
+    def _validated_image(self, image: str) -> str:
+        if any(ch in image for ch in ("\x00", "\n", "\r")):
+            raise ValueError("invalid notification image path")
+        raw = Path(image)
+        if not raw.is_absolute() or ".." in raw.parts or raw.is_symlink():
+            raise ValueError("notification image path is not allowed")
+        resolved = raw.resolve(strict=False)
+        if self.image_dir is not None:
+            root = self.image_dir.resolve()
+            if resolved.parent != root or resolved.suffix != ".jpg":
+                raise ValueError("notification image must be inside the event cache")
+            if resolved.exists() and not resolved.is_file():
+                raise ValueError("notification image must be a regular file")
+        return str(resolved)
 
     def command(self, event_id: str, camera_id: str, camera_name: str, kinds: list[str],
                 start_ms: int, image: str | None) -> list[str]:
@@ -48,7 +65,7 @@ class Notifier:
             f"--hint=string:omarchy-exec-argv:{json.dumps([*self.live_argv, camera_id])}",
         ]
         if image:
-            argv.append(f"--hint=string:image-path:{image}")
+            argv.append(f"--hint=string:image-path:{self._validated_image(image)}")
         if replaces := self._ids.get(event_id):
             argv.append(f"--replace-id={replaces}")
         # `--` keeps a camera name that starts with a dash from reading as an option.
