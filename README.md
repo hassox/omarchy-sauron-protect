@@ -235,7 +235,7 @@ live_quality = "high"     # high | medium | low
 player = ["mpv", "--profile=low-latency", "--untimed", "--no-cache", "--force-window=immediate"]
 ```
 
-Sauron requires encrypted `rtsps://` (plaintext `rtsp://` is rejected) and verifies the RTSPS port's certificate against the recorded console certificate before starting the player. For `mpv`, Sauron enforces `--tls-verify=yes --rtsp-transport=tcp` (keeping both signaling and media inside TLS) and hands the stream address on stdin so the access token never appears in the process list. A different `player` gets the `rtsps://` address as a command-line argument, which other users on the machine can read while it runs.
+Sauron requires encrypted `rtsps://` (plaintext `rtsp://` is rejected) and binds the stream directly to a single TLS connection verified against the recorded console certificate (via an ephemeral per-session mutual-TLS loopback relay to `mpv` with `--tls-verify=yes --rtsp-transport=tcp`). The stream address goes to `mpv` on stdin so the access token never appears in the process list. A custom `player` other than `mpv` requires [instant live video](#instant-live-video-optional), which pipes verified fMP4 video on stdin.
 
 Setup always pins `cert_sha256` (including for certificates from a public authority). If you edit `config.toml` by hand for a single host with a publicly trusted certificate, you may leave `cert_sha256` empty, but `fallback_hosts` always requires `cert_sha256`.
 
