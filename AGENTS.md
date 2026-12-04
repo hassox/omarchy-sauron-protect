@@ -48,6 +48,37 @@ Sauron runs all day in the background on a desktop, so it must be fast and small
 - Keep commits focused, with a short imperative subject line and a body that says why when it isn't obvious.
 - Don't commit `__pycache__/`.
 
+## Releasing and marketplace verification
+
+The Omarchy Plugin Marketplace (`omacom/omarchy-plugin-marketplace`) pins each verified snapshot to an exact 40-character commit SHA on `master`, not a Git tag or version string (see `VERIFICATION.md` and `SUBMISSION.md` in that repo). Any commit pushed to `master` after verification marks the catalog listing `Update unverified` until promoted.
+
+1. **Check open reviews first.** Before bumping a version or opening a verification request, list open issues for `sauron`:
+
+   ```bash
+   gh issue list --repo omacom/omarchy-plugin-marketplace --search "sauron" --state open
+   ```
+
+   Read all comments on any open issue and address pending feedback before requesting review.
+
+2. **Start a new release (no open verification issue):**
+   - Run the Python tests, `omarchy plugin validate .`, `/usr/lib/qt6/bin/qmllint` (using `$OMARCHY_PATH/shell/.qmllint.ini` rules with a `qs -> $OMARCHY_PATH/shell` import path), and the security sweep below.
+   - Bump the version in both `manifest.json` and `sauron/__init__.py` (CI fails if they differ).
+   - Open a PR and merge it into `master`. Once CI passes, `.github/workflows/release.yml` tags `vX.Y.Z`, creates the GitHub release, and opens `[Verify]: sauron X.Y.Z` on `omacom/omarchy-plugin-marketplace` using `MARKETPLACE_TOKEN`.
+   - Confirm both bot comments appear and pass (`Plugin update validation` including Quattro compatibility, and `Automated security baseline`) with the `validated` label.
+
+3. **Respond to review or validation feedback (open verification issue exists):**
+   - **Do not bump the version** and **do not open a duplicate verification issue.**
+   - Merge the fix into `master` via a PR with `manifest.json` and `sauron/__init__.py` unchanged. Because `vX.Y.Z` already exists, `release.yml` skips tagging and does not open a new issue.
+   - Edit `### Target commit` in the existing open issue body to the new full 40-character `master` HEAD SHA. Editing the issue automatically reruns compatibility validation and the Automated Security Baseline and updates both bot comments in place.
+   - Confirm both bot comments reflect the new SHA and pass, then reply on the issue summarizing the fixes.
+   - Note: `vX.Y.Z` stays on the commit where it was originally tagged unless moved later; the marketplace tracks the commit SHA, not the tag.
+
+4. **Approval, publication, and cleanup:**
+   - A write-authorized marketplace maintainer applies `approved-and-verified` last, after the current bot reports exist. Publication rescans the exact commit, promotes the snapshot, and closes the issue automatically.
+   - If publication fails before registration, do not rerun the failed workflow: fix the blocker, edit the issue to generate fresh bot reports, and ask a maintainer to remove and reapply `approved-and-verified`.
+   - Keep at most one open `[Verify]: sauron` issue at a time. Close superseded issues (`--reason "not planned"`) with a comment linking to the active issue.
+   - After merging to `master`, update the local install with `omarchy plugin update sauron --yes` (which pulls `origin/master`, validates, and runs `omarchy-shell shell reloadPlugins`). If Python files changed, also run `omarchy-shell sauron restart`. Because `keepLoaded` is `true`, `Service.qml` reloads on the next `omarchy-shell` restart.
+
 ## Security sweep before every commit
 
 Before committing, review the staged diff for security problems. Use the `security-review` skill, or do it by hand against this checklist:
