@@ -160,9 +160,9 @@ class PrivateApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await api.event_thumbnail("nope"))
 
     async def test_livestream_websocket_carries_fmp4_frames(self):
-        from sauron.live import Demux
+        from sauron.live import LIVESTREAM_MAX_MESSAGE, Demux
         url = await self.api().livestream_url("cam-front", 0)
-        socket = await net.WebSocket.connect(url, support.pin(), max_size=None)
+        socket = await net.WebSocket.connect(url, support.pin(), max_size=LIVESTREAM_MAX_MESSAGE)
         demux, out = Demux(), b""
         while b"moof2" not in out:
             out += demux.push(await socket.recv())

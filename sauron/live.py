@@ -18,6 +18,8 @@ from .config import Config
 
 # Protect sends a fragment every 100 ms; this much silence means the stream is dead.
 LIVESTREAM_SILENCE = 10.0
+LIVESTREAM_MAX_MESSAGE = 8 * 1024 * 1024
+LIVESTREAM_MAX_SEGMENT = 8 * 1024 * 1024
 RELAY_CONNECT_TIMEOUT = 10.0
 
 # Livestream frames are `[type u8][length u24 BE][payload]` and may span websocket messages
@@ -30,42 +32,61 @@ class Demux:
     """Reassembles the livestream into plain fMP4: the init segment (ftyp+moov) once, then each
     media segment as moof, mdat, video, audio (the order the controller uses)."""
 
-    def __init__(self):
+    def __init__(self, max_segment: int = LIVESTREAM_MAX_SEGMENT):
+        if isinstance(max_segment, bool) or not isinstance(max_segment, int) or max_segment <= 0:
+            raise ValueError("max_segment must be a positive integer")
+        self.max_segment = max_segment
         self.pending = bytearray()
         self.parts = [bytearray() for _ in range(4)]
+        self._segment_bytes = 0
         self.init_sent = False
 
+    def _clear_parts(self) -> None:
+        for part in self.parts:
+            part.clear()
+        self._segment_bytes = 0
+
+    def _reset(self) -> None:
+        self.pending.clear()
+        self._clear_parts()
+
     def push(self, message: bytes) -> bytes:
-        self.pending += message
         out = bytearray()
-        offset = 0
-        while offset + 4 <= len(self.pending):
-            kind = self.pending[offset]
-            length = int.from_bytes(self.pending[offset + 1: offset + 4], "big")
-            if kind < TIMESTAMP:
-                # Lost frame sync: drop what we have and resynchronise on a later message.
-                self.pending.clear()
-                for part in self.parts:
-                    part.clear()
-                return bytes(out)
-            if offset + 4 + length > len(self.pending):
-                break
-            payload = self.pending[offset + 4: offset + 4 + length]
-            if kind == INIT and not self.init_sent:
-                out += payload
-                self.init_sent = True
-            elif kind == BEGIN:
-                for part in self.parts:
-                    part.clear()
-            elif kind in _PART:
-                self.parts[_PART[kind]] += payload
-            elif kind == END:
-                for part in self.parts:
-                    if self.init_sent:
-                        out += part
-                    part.clear()
-            offset += 4 + length
-        del self.pending[:offset]
+        step = self.max_segment + 4
+        for start in range(0, len(message), step):
+            self.pending += message[start: start + step]
+            offset = 0
+            while offset + 4 <= len(self.pending):
+                kind = self.pending[offset]
+                length = int.from_bytes(self.pending[offset + 1: offset + 4], "big")
+                if kind < TIMESTAMP:
+                    # Lost frame sync: drop what we have and resynchronise on a later message.
+                    self._reset()
+                    return bytes(out)
+                if length > self.max_segment:
+                    self._reset()
+                    raise ValueError(f"livestream frame exceeds {self.max_segment} bytes")
+                if offset + 4 + length > len(self.pending):
+                    break
+                payload = self.pending[offset + 4: offset + 4 + length]
+                if kind == INIT and not self.init_sent:
+                    out += payload
+                    self.init_sent = True
+                elif kind == BEGIN:
+                    self._clear_parts()
+                elif kind in _PART:
+                    if self._segment_bytes + length > self.max_segment:
+                        self._reset()
+                        raise ValueError(f"livestream segment exceeds {self.max_segment} bytes")
+                    self.parts[_PART[kind]] += payload
+                    self._segment_bytes += length
+                elif kind == END:
+                    for part in self.parts:
+                        if self.init_sent:
+                            out += part
+                    self._clear_parts()
+                offset += 4 + length
+            del self.pending[:offset]
         return bytes(out)
 
 
@@ -297,10 +318,10 @@ async def instant(config: Config, client: protect.Protect, camera: protect.Camer
         return False
     api = private_api.PrivateApi(client, config.username, password)
     url = await api.livestream_url(camera.id, private_api.channel(config.live_quality))
-    socket = await net.WebSocket.connect(url, config.pin, max_size=None)
+    socket = await net.WebSocket.connect(url, config.pin, max_size=LIVESTREAM_MAX_MESSAGE)
     player = await spawn_player(list(config.player), title, None)
     focus = asyncio.create_task(_focus_when_mapped(player.pid))
-    demux = Demux()
+    demux = Demux(LIVESTREAM_MAX_SEGMENT)
     fed = False
     ended: BaseException | None = None
     player_gone = asyncio.create_task(player.wait())
@@ -325,7 +346,11 @@ async def instant(config: Config, client: protect.Protect, camera: protect.Camer
                 break
             if isinstance(message, str):
                 continue
-            out = demux.push(message)
+            try:
+                out = demux.push(message)
+            except ValueError as err:
+                ended = err
+                break
             if not out:
                 continue
             try:

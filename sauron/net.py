@@ -368,7 +368,7 @@ class WebSocket:
         self._writer = writer
         self._protocol = protocol
         self._events: list = []
-        self._fragments: list[bytes] = []
+        self._fragments = bytearray()
         self._fragment_text = False
 
     @classmethod
@@ -377,9 +377,11 @@ class WebSocket:
         url: str,
         pin: bytes | None,
         headers: list[tuple[str, str]] | None = None,
-        max_size: int | None = 2**20,
+        max_size: int = 2**20,
         timeout: float = 10.0,
     ) -> WebSocket:
+        if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size <= 0:
+            raise ValueError("websocket max_size must be a positive integer")
         endpoint = Endpoint.of(url)
         reader, writer = await open_stream(endpoint, pin, min(timeout, 3.0))
         protocol = ClientProtocol(parse_uri(url), max_size=max_size)
@@ -404,15 +406,19 @@ class WebSocket:
         while True:
             if not await self._read_more():
                 raise TransportError("connection closed during the websocket handshake")
+            response = None
             for event in self._protocol.events_received():
-                if isinstance(event, WsResponse):
-                    error = self._protocol.handshake_exc
-                    if isinstance(error, InvalidStatus):
-                        raise WsHttpError(error.response.status_code)
-                    if error is not None:
-                        raise TransportError(f"websocket handshake failed ({error})") from error
-                    return
-                self._events.append(event)
+                if response is None and isinstance(event, WsResponse):
+                    response = event
+                else:
+                    self._events.append(event)
+            if response is not None:
+                error = self._protocol.handshake_exc
+                if isinstance(error, InvalidStatus):
+                    raise WsHttpError(error.response.status_code)
+                if error is not None:
+                    raise TransportError(f"websocket handshake failed ({error})") from error
+                return
 
     async def _read_more(self) -> bool:
         """Feeds the protocol one read; False at end of stream."""
@@ -425,6 +431,11 @@ class WebSocket:
         else:
             self._protocol.receive_eof()
         await self._flush()
+        exc = self._protocol.parser_exc
+        if exc is not None and not isinstance(exc, EOFError):
+            self._fragments.clear()
+            await close_stream(self._writer)
+            raise TransportError(f"websocket protocol error: {exc}") from None
         return bool(data)
 
     async def _flush(self) -> None:
@@ -459,17 +470,20 @@ class WebSocket:
         if frame.opcode is Opcode.CLOSE:
             raise WsClosed("closed by the console")
         if frame.opcode in (Opcode.TEXT, Opcode.BINARY):
-            self._fragments = [bytes(frame.data)]
             self._fragment_text = frame.opcode is Opcode.TEXT
-        elif frame.opcode is Opcode.CONT:
-            self._fragments.append(bytes(frame.data))
-        else:
-            return None  # ping/pong: the protocol answers pings itself
-        if not frame.fin:
+            if frame.fin:
+                self._fragments.clear()
+                return frame.data.decode() if self._fragment_text else bytes(frame.data)
+            self._fragments = bytearray(frame.data)
             return None
-        data = b"".join(self._fragments)
-        self._fragments = []
-        return data.decode() if self._fragment_text else data
+        if frame.opcode is Opcode.CONT:
+            self._fragments += frame.data
+            if not frame.fin:
+                return None
+            data = bytes(self._fragments)
+            self._fragments.clear()
+            return data.decode() if self._fragment_text else data
+        return None  # ping/pong: the protocol answers pings itself
 
     async def ping(self) -> None:
         self._protocol.send_ping(b"")
@@ -482,4 +496,5 @@ class WebSocket:
                 await self._flush()
         except TransportError:
             pass
+        self._fragments.clear()
         await close_stream(self._writer)
