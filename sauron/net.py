@@ -160,10 +160,10 @@ async def _leaf_of(endpoint: Endpoint, timeout: float, alpn: bool = True) -> byt
     try:
         return writer.get_extra_info("ssl_object").getpeercert(binary_form=True) or b""
     finally:
-        await _close(writer)
+        await close_stream(writer)
 
 
-async def _close(writer: asyncio.StreamWriter) -> None:
+async def close_stream(writer: asyncio.StreamWriter) -> None:
     writer.close()
     try:
         async with asyncio.timeout(1):
@@ -181,7 +181,7 @@ async def open_stream(endpoint: Endpoint, pin: bytes | None, timeout: float, alp
         reader, writer = await _connect(endpoint, _PINNED if alpn else _PINNED_RAW, timeout)
         leaf = writer.get_extra_info("ssl_object").getpeercert(binary_form=True) or b""
         if not leaf or sha256(leaf) != pin:
-            await _close(writer)
+            await close_stream(writer)
             raise Rejection("mismatch", leaf)
         return reader, writer
     try:
@@ -191,18 +191,11 @@ async def open_stream(endpoint: Endpoint, pin: bytes | None, timeout: float, alp
     else:
         leaf = writer.get_extra_info("ssl_object").getpeercert(binary_form=True) or b""
         if not leaf:
-            await _close(writer)
+            await close_stream(writer)
             raise TransportError("console presented no certificate")
         return reader, writer
     leaf = await _leaf_of(endpoint, timeout, alpn=alpn)
     raise Rejection("untrusted", leaf, reason)
-
-
-async def verify_tls(host: str, port: int, pin: bytes | None, timeout: float) -> None:
-    """Completes a TLS handshake against `host:port` and validates its certificate without sending
-    any application bytes."""
-    _, writer = await open_stream(Endpoint("https", host, port), pin, timeout, alpn=False)
-    await _close(writer)
 
 
 # ---------------------------------------------------------------------------------------- HTTP
@@ -271,13 +264,13 @@ class HttpClient:
         try:
             response = await self._exchange(conn, method, target, headers, body)
         except TransportError as err:
-            await _close(conn.writer)
+            await close_stream(conn.writer)
             # A kept-alive connection the console already dropped: retry once on a fresh one.
             if reused and method == "GET" and not isinstance(err, Rejection):
                 return await self._request(method, target, headers, body)
             raise
         except BaseException:
-            await _close(conn.writer)
+            await close_stream(conn.writer)
             raise
         self._give_back(conn)
         return response
@@ -395,10 +388,10 @@ class WebSocket:
             async with asyncio.timeout(timeout):
                 await socket._handshake(headers or [])
         except TimeoutError as err:
-            await _close(writer)
+            await close_stream(writer)
             raise TransportError(f"websocket handshake timed out after {timeout:g}s") from err
         except BaseException:
-            await _close(writer)
+            await close_stream(writer)
             raise
         return socket
 
@@ -489,4 +482,4 @@ class WebSocket:
                 await self._flush()
         except TransportError:
             pass
-        await _close(self._writer)
+        await close_stream(self._writer)
