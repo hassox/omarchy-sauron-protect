@@ -30,6 +30,7 @@ AUTH_BACKOFF = 60.0
 # Route changes arrive in bursts; wait for this much quiet before acting on them.
 NETWORK_SETTLE = 2.0
 EVENT_IMAGES_KEPT = 50
+OPEN_EVENTS_MAX = 256
 ENDED_REMEMBERED = 256
 EVENT_QUEUE_MAX = 16
 EVENT_WORKERS = 3
@@ -42,7 +43,26 @@ def now_ms() -> int:
 
 def _safe_id(value: str) -> bool:
     """Camera and event ids go into file names."""
-    return bool(value) and all(c.isascii() and (c.isalnum() or c in "-_") for c in value)
+    return (
+        bool(value)
+        and len(value) <= 128
+        and value[0].isascii()
+        and value[0].isalnum()
+        and all(c.isascii() and (c.isalnum() or c in "-_") for c in value)
+    )
+
+
+def _cache_path(directory: Path, item_id: str) -> Path | None:
+    if not _safe_id(item_id):
+        return None
+    root = directory.resolve()
+    raw = root / f"{item_id}.jpg"
+    if raw.is_symlink():
+        return None
+    candidate = raw.resolve(strict=False)
+    if candidate.parent != root:
+        return None
+    return candidate
 
 
 # ------------------------------------------------------------------------------- events
@@ -86,14 +106,25 @@ class Events:
     """The console's open events, and the ids of recently ended ones: Protect keeps sending
     updates for an event after its end."""
 
-    def __init__(self):
-        self.open: dict[str, OpenEvent] = {}
+    def __init__(self, max_open: int = OPEN_EVENTS_MAX):
+        if isinstance(max_open, bool) or not isinstance(max_open, int) or max_open <= 0:
+            raise ValueError("max_open must be a positive integer")
+        self.max_open = max_open
+        self.open: OrderedDict[str, OpenEvent] = OrderedDict()
         self.ended: OrderedDict[str, None] = OrderedDict()
 
-    def apply(self, action: str, item: dict, filter: Filter, known, now: float) -> list[Change]:
+    def apply(
+        self,
+        action: str,
+        item: dict,
+        filter: Filter,
+        known,
+        now: float,
+        wall_ms: int | None = None,
+    ) -> list[Change]:
         changes: list[Change] = []
         event_id = item.get("id")
-        if not isinstance(event_id, str) or event_id in self.ended:
+        if not isinstance(event_id, str) or not _safe_id(event_id) or event_id in self.ended:
             return changes
         types = item.get("smartDetectTypes")
         end = item.get("end") if isinstance(item.get("end"), int) else None
@@ -120,28 +151,44 @@ class Events:
         if event_type not in event_log.EVENT_TYPES or not known(camera):
             return changes
         event = OpenEvent(camera, event_type, event_log.event_kinds(event_type, types), start, now)
+        if end is None:
+            evict_end = start if wall_ms is None else wall_ms
+            while len(self.open) >= self.max_open:
+                oldest_id = next(iter(self.open))
+                changes += self._end(oldest_id, evict_end, True)
+            self.open[event_id] = event
+            changes.append(Change("start", event_id, _copy(event),
+                                  notify=filter.matches(camera, event.kinds)))
+            return changes
         changes.append(Change("start", event_id, _copy(event),
                               notify=filter.matches(camera, event.kinds)))
-        self.open[event_id] = event
-        if end is not None:
-            changes += self._end(event_id, end, False)
+        self._remember_ended(event_id)
+        changes.append(Change("end", event_id, event, end=end, forced=False))
         return changes
+
+    def _remember_ended(self, event_id: str) -> None:
+        self.ended[event_id] = None
+        while len(self.ended) > ENDED_REMEMBERED:
+            self.ended.popitem(last=False)
 
     def _end(self, event_id: str, end: int, forced: bool) -> list[Change]:
         event = self.open.pop(event_id, None)
         if event is None:
             return []
-        self.ended[event_id] = None
-        while len(self.ended) > ENDED_REMEMBERED:
-            self.ended.popitem(last=False)
+        self._remember_ended(event_id)
         return [Change("end", event_id, event, end=end, forced=forced)]
 
     def end_all(self, end: int) -> list[Change]:
         return [c for event_id in list(self.open) for c in self._end(event_id, end, True)]
 
     def end_stale(self, now: float, end: int) -> list[Change]:
-        stale = [i for i, e in self.open.items() if now - e.seen > EVENT_TTL]
-        return [c for event_id in stale for c in self._end(event_id, end, True)]
+        changes: list[Change] = []
+        while self.open:
+            event_id, event = next(iter(self.open.items()))
+            if now - event.seen <= EVENT_TTL:
+                break
+            changes += self._end(event_id, end, True)
+        return changes
 
 
 def _copy(event: OpenEvent) -> OpenEvent:
@@ -212,7 +259,7 @@ class Daemon:
         self.seq = 0
         self.event_log: Path | None = None
         self.writer = event_log.Writer(lambda message: self.log("warn", message))
-        self.notifier = Notifier(live_argv)
+        self.notifier = Notifier(live_argv, image_dir=self.events_dir)
         self.setup = onboarding.Onboarding(self.config_path, self._setup_saved)
         self.background: set[asyncio.Task] = set()
         self._notify_queue: OrderedDict[str, _NotifyJob] = OrderedDict()
@@ -409,8 +456,15 @@ class Daemon:
     def set_cameras(self, cameras: list[protect.Camera]) -> None:
         previous, self.cameras = self.cameras, {}
         for info in cameras:
+            snap = _cache_path(self.snap_dir, info.id)
+            if snap is None:
+                self.log("warn", f"ignoring camera with unsafe id {info.id!r}")
+                continue
             seq = previous[info.id].seq if info.id in previous else 0
-            self.cameras[info.id] = Cam(info, info.kinds(), seq, str(self.snap_dir / f"{info.id}.jpg"))
+            self.cameras[info.id] = Cam(info, info.kinds(), seq, str(snap))
+        for stale in list(self.snapshot_errors):
+            if stale not in self.cameras:
+                self.snapshot_errors.pop(stale, None)
         self.emit_cameras()
 
     def patch_camera(self, item: dict) -> None:
@@ -472,13 +526,13 @@ class Daemon:
     async def store_snapshot(self, client: protect.Protect, camera: str, event: str | None) -> Path | None:
         """Replaces `snap/<camera>.jpg` (and `events/<event>.jpg` if given) with a fresh
         low-quality snapshot and announces it. Returns the event image path."""
-        if not _safe_id(camera) or (event is not None and not _safe_id(event)):
+        snap = _cache_path(self.snap_dir, camera)
+        image = _cache_path(self.events_dir, event) if event is not None else None
+        if snap is None or (event is not None and image is None):
             raise ValueError("refusing unsafe id in file name")
         jpeg = await client.snapshot(camera, False)
-        _write_atomic(self.snap_dir / f"{camera}.jpg", jpeg)
-        image = None
-        if event is not None:
-            image = self.events_dir / f"{event}.jpg"
+        _write_atomic(snap, jpeg)
+        if image is not None:
             _write_atomic(image, jpeg)
         self.seq += 1
         cam = self.cameras.get(camera)
@@ -491,7 +545,7 @@ class Daemon:
 
     def on_event(self, action: str, item: dict) -> None:
         changes = self.events.apply(action, item, self.filter, lambda c: c in self.cameras,
-                                    time.monotonic())
+                                    time.monotonic(), now_ms())
         self.publish(changes)
 
     def publish(self, changes: list[Change]) -> None:
@@ -524,14 +578,18 @@ class Daemon:
         connection = self.connection
         if connection is None or connection.client is None:
             return
+        if not _safe_id(event_id) or not _safe_id(event.camera):
+            self.log("warn", "ignoring event with unsafe id")
+            return
         copied = _copy(event)
         camera_name = self.camera_name(copied.camera)
         desktop = self.filter.desktop
         if desktop:
-            previous = self.events_dir / f"{event_id}.jpg"
+            previous = _cache_path(self.events_dir, event_id)
+            image = str(previous) if previous is not None and previous.is_file() else None
             self._enqueue_notify(_NotifyJob(
                 self.generation, event_id, copied.camera, camera_name,
-                list(copied.kinds), copied.start, str(previous) if previous.exists() else None,
+                list(copied.kinds), copied.start, image,
             ))
         self._enqueue_snapshot(_EventJob(
             self.generation, connection, connection.client, event_id, copied, camera_name, desktop,
@@ -562,7 +620,7 @@ class Daemon:
                     await self.notifier.notify(
                         job.event_id, job.camera, job.camera_name, job.kinds, job.start, job.image
                     )
-                except RuntimeError as err:
+                except (RuntimeError, ValueError) as err:
                     self.log("warn", f"notification: {err}")
         finally:
             self._notify_worker = None

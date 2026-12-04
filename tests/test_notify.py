@@ -1,6 +1,8 @@
 import asyncio
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from tests import support  # noqa: F401
@@ -55,6 +57,39 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(argv[separator + 1], "Person · --evil")
         self.assertEqual(len(argv), separator + 3)
         self.assertFalse(any("--evil" in arg for arg in argv[:separator]))
+
+    def test_image_path_is_confined_to_image_dir_and_rejects_traversal_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            events_dir = base / "events"
+            events_dir.mkdir()
+            valid = events_dir / "e1.jpg"
+            valid.write_bytes(b"jpg")
+            outside = base / "outside.jpg"
+            outside.write_bytes(b"secret")
+            link = events_dir / "link.jpg"
+            link.symlink_to(outside)
+            other_ext = events_dir / "note.txt"
+            other_ext.write_text("hi")
+            subdir = events_dir / "dir.jpg"
+            subdir.mkdir()
+
+            confined = notify.Notifier(LIVE_ARGV, image_dir=events_dir)
+            argv = confined.command("e1", "cam1", "Porch", ["person"], MS, str(valid))
+            self.assertEqual(self.hint(argv, "image-path"), str(valid.resolve()))
+
+            for bad in (
+                str(outside),
+                f"{events_dir}/../outside.jpg",
+                str(link),
+                str(other_ext),
+                str(subdir),
+                "e1.jpg",
+                f"{valid}\n--urgency=critical",
+                f"{valid}\x00",
+            ):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    confined.command("e1", "cam1", "Porch", ["person"], MS, bad)
 
 
 class TimeoutTest(unittest.IsolatedAsyncioTestCase):

@@ -103,6 +103,32 @@ class EventsTest(unittest.TestCase):
         self.assertEqual([(c.id, c.forced) for c in rest], [("young", True)])
         self.assertEqual(h.events.open, {})
 
+    def test_open_events_evicts_oldest_when_at_capacity(self):
+        for bad in (0, -1, True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                Events(max_open=bad)
+        events = Events(max_open=3)
+        flt = Filter(notify=["person"])
+        for i in range(3):
+            events.apply("add", full(f"e{i}", start=1000 + i), flt, lambda c: c in CAMERAS, float(i), 1000 + i)
+        changes = events.apply("add", full("e3", start=1003), flt, lambda c: c in CAMERAS, 3.0, 5000)
+        self.assertEqual(
+            [(c.phase, c.id, c.end, c.forced, c.notify) for c in changes],
+            [("end", "e0", 5000, True, False), ("start", "e3", None, False, True)],
+        )
+        self.assertEqual(list(events.open), ["e1", "e2", "e3"])
+        self.assertIn("e0", events.ended)
+        closed = events.apply("update", full("e4", start=1004, end=6000), flt, lambda c: c in CAMERAS, 4.0, 6000)
+        self.assertEqual([(c.phase, c.id, c.forced) for c in closed], [("start", "e4", False), ("end", "e4", False)])
+        self.assertEqual(list(events.open), ["e1", "e2", "e3"])
+
+    def test_unsafe_event_ids_are_rejected(self):
+        h = Harness()
+        for bad in ("", ".", "..", "../secret", "a/b", "a\\b", "-flag", "_lead", "a.b", "e\x001", "x" * 129):
+            with self.subTest(bad=bad):
+                self.assertEqual(h.send("add", full(bad)), [])
+        self.assertEqual(h.events.open, {})
+
 
 class EventQueueTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -249,6 +275,41 @@ class EventQueueTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
         self.assertEqual(notified, [])
         self.assertEqual(snapped, [])
+
+    async def test_unsafe_event_id_and_symlink_cannot_expose_outside_image(self):
+        outside = self.daemon.events_dir.parent / "secret.jpg"
+        outside.write_bytes(b"secret")
+        symlink = self.daemon.events_dir / "sym1.jpg"
+        symlink.symlink_to(outside)
+        notified: list[tuple[str, str | None]] = []
+        snapped: list[str] = []
+
+        async def record_notify(event_id, camera_id, camera_name, kinds, start_ms, image=None):
+            notified.append((event_id, image))
+
+        async def record_snap(client, camera, event_id):
+            snapped.append(event_id)
+            return None
+
+        self.daemon.notifier.notify = record_notify
+        self.daemon.store_snapshot = record_snap
+        self.daemon.on_event("add", full("../secret"))
+        self.daemon.event_actions("../secret", OpenEvent("cam-a", "smartDetectZone", ["person"], 1000, 1.0))
+        self.daemon.event_actions("sym1", OpenEvent("cam-a", "smartDetectZone", ["person"], 1001, 2.0))
+        while self.daemon.background:
+            await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
+        self.assertEqual(notified, [("sym1", None)])
+        self.assertEqual(snapped, ["sym1"])
+
+    async def test_set_cameras_rejects_unsafe_camera_ids_and_prunes_errors(self):
+        self.daemon.snapshot_errors["stale-cam"] = "boom"
+        self.daemon.set_cameras([
+            protect.Camera("../escape", name="Bad"),
+            protect.Camera("cam-a", name="Driveway"),
+        ])
+        self.assertEqual(list(self.daemon.cameras), ["cam-a"])
+        self.assertNotIn("stale-cam", self.daemon.snapshot_errors)
+        self.assertTrue(any("unsafe id" in m["message"] for m in self.out.of("log")))
 
 
 if __name__ == "__main__":
