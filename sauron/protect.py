@@ -192,15 +192,19 @@ class Protect:
                                    timeout=SNAPSHOT_TIMEOUT)
 
     async def stream_url(self, camera: str, quality: str) -> str:
-        """The RTSPS URL for `quality`, creating the stream when it doesn't exist yet."""
+        """The validated RTSPS URL for `quality`, creating the stream when it doesn't exist yet."""
         path = f"/v1/cameras/{camera}/rtsps-stream"
         streams = await self._json(path)
-        if isinstance(streams, dict) and isinstance(streams.get(quality), str):
-            return streams[quality]
-        created = await self._json(path, {"qualities": [quality]}, method="POST")
-        if isinstance(created, dict) and isinstance(created.get(quality), str):
-            return created[quality]
-        raise BadResponse(f"console returned no {quality} stream")
+        raw = streams.get(quality) if isinstance(streams, dict) else None
+        if not isinstance(raw, str):
+            created = await self._json(path, {"qualities": [quality]}, method="POST")
+            raw = created.get(quality) if isinstance(created, dict) else None
+        if not isinstance(raw, str):
+            raise BadResponse(f"console returned no {quality} stream")
+        try:
+            return fixup_stream_url(raw, self.hostname)
+        except ValueError as err:
+            raise BadResponse(str(err)) from None
 
     async def subscribe(self, topic: str) -> net.WebSocket:
         url = f"wss://{self.endpoint.authority}{self.api_path}/v1/subscribe/{topic}"
@@ -224,15 +228,15 @@ def _api_error(body: bytes) -> str:
 
 
 def fixup_stream_url(url: str, hostname: str) -> str:
-    """Drops `enableSrtp` and points the URL at the console, keeping its port. The URL goes
-    straight to the player, which would open anything, so only RTSP(S) is accepted."""
+    """Drops `enableSrtp` (signaling and media ride inside TLS over TCP) and points the URL at the
+    console, keeping its port. The URL goes straight to the player, so only `rtsps://` is accepted."""
     parts = urlsplit(url)
-    if parts.scheme not in ("rtsps", "rtsp") or not parts.hostname:
-        raise ValueError("stream URL must be rtsps:// or rtsp://")
+    if parts.scheme != "rtsps" or not parts.hostname:
+        raise ValueError("stream URL must be rtsps://")
     host = f"[{hostname}]" if ":" in hostname else hostname
     netloc = f"{host}:{parts.port}" if parts.port else host
     query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "enableSrtp"]
-    return urlunsplit((parts.scheme, netloc, parts.path, urlencode(query), ""))
+    return urlunsplit(("rtsps", netloc, parts.path, urlencode(query), ""))
 
 
 # ------------------------------------------------------------------------------ failures

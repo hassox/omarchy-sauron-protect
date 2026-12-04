@@ -14,10 +14,10 @@ def attempts(*pairs: tuple[str, BaseException]) -> ConnectError:
 
 
 class StreamUrlTest(unittest.TestCase):
-    def test_stream_url_must_be_rtsp(self):
+    def test_stream_url_must_be_rtsps(self):
         # The URL goes straight to the player, which would open anything.
-        for url in ["file:///etc/passwd", "http://10.0.0.5/x", "-i"]:
-            with self.subTest(url=url), self.assertRaises(ValueError):
+        for url in ["rtsp://10.0.0.5:7447/tok", "file:///etc/passwd", "http://10.0.0.5/x", "-i"]:
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "rtsps://"):
                 protect.fixup_stream_url(url, "192.0.2.10")
 
     def test_stream_url_loses_srtp_and_points_at_the_console(self):

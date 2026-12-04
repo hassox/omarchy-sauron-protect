@@ -235,7 +235,7 @@ live_quality = "high"     # high | medium | low
 player = ["mpv", "--profile=low-latency", "--untimed", "--no-cache", "--force-window=immediate"]
 ```
 
-Sauron hands `mpv` the camera's stream address on stdin, so the access token in it never appears in the process list. A different `player` gets the address as a command-line argument, which other users on the machine can read while it runs.
+Sauron requires encrypted `rtsps://` (plaintext `rtsp://` is rejected) and verifies the RTSPS port's certificate against the recorded console certificate before starting the player. For `mpv`, Sauron enforces `--tls-verify=yes --rtsp-transport=tcp` (keeping both signaling and media inside TLS) and hands the stream address on stdin so the access token never appears in the process list. A different `player` gets the `rtsps://` address as a command-line argument, which other users on the machine can read while it runs.
 
 Setup always pins `cert_sha256` (including for certificates from a public authority). If you edit `config.toml` by hand for a single host with a publicly trusted certificate, you may leave `cert_sha256` empty, but `fallback_hosts` always requires `cert_sha256`.
 
@@ -265,7 +265,7 @@ UniFi Protect ──livestream or RTSPS──▶ sauron live ──▶ mpv
 
 ## Development
 
-The daemon is plain Python 3.11+ using only the standard library, plus two vendored, pure-Python protocol libraries (`websockets` and `h11`, see [`sauron/_vendor/README.md`](sauron/_vendor/README.md)). Run the tests from the repository root:
+The daemon is plain Python 3.11+ using only the standard library, plus two vendored, pure-Python protocol libraries (`websockets` and `h11`, see [`sauron/_vendor/README.md`](sauron/_vendor/README.md)). Contributor conventions, layout, and marketplace release steps live in [`docs/development.md`](docs/development.md). Run the tests from the repository root:
 
 ```bash
 python3 -m unittest discover -s tests -t .

@@ -1,4 +1,4 @@
-# Agent instructions
+# Development guide
 
 Sauron is an Omarchy bar plugin that watches UniFi Protect cameras. A Python daemon (`sauron/`, started by `bin/sauron`) talks to the console, and QML files at the repo root draw the eye and panel. It runs straight from the plugin folder with the system Python: nothing is built or installed. The README is the source of truth for user-facing behavior.
 
@@ -10,7 +10,7 @@ Sauron is an Omarchy bar plugin that watches UniFi Protect cameras. A Python dae
 - `Service.qml`, `Panel.qml`, `SetupForm.qml`, `EyeIcon.qml`, `SnapshotImage.qml`, `Kinds.js`: the plugin UI.
 - `manifest.json`: the Omarchy plugin manifest. Its settings schema and defaults must stay in step with what the daemon and QML read, and its version with `sauron/__init__.py`.
 - `tests/`: `unittest` tests. `tools/mock_protect.py` is a fake console that the end-to-end tests run over real TLS.
-- `docs/`: README images. `preview.png` is the marketplace card.
+- `docs/`: README images and this development guide. `preview.png` is the marketplace card.
 
 ## Commands
 

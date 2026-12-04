@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from urllib.parse import urlsplit
 
 from . import hypr, keyring, net, private_api, protect
 from .config import Config
@@ -72,8 +73,10 @@ def player_command(player: list[str], title: str, url: str | None) -> tuple[list
         argv.append(f"--title={title}")
     if url is None:
         return argv + ["-"], False
+    if urlsplit(url).scheme != "rtsps":
+        raise ValueError("stream URL must be rtsps://")
     if is_mpv:
-        return argv + ["--playlist=-"], True
+        return argv + ["--tls-verify=yes", "--rtsp-transport=tcp", "--playlist=-"], True
     return argv + [url], False
 
 
@@ -179,6 +182,13 @@ async def rtsps(config: Config, client: protect.Protect, camera: protect.Camera,
     except Exception as err:
         raise RuntimeError(f"cannot get {config.live_quality} stream for {camera.display_name}: {err}") from err
     url = protect.fixup_stream_url(url, client.hostname)
+    port = urlsplit(url).port or 322
+    try:
+        await net.verify_tls(client.hostname, port, config.pin, protect.CONNECT_TIMEOUT)
+    except (net.TransportError, ValueError) as err:
+        raise RuntimeError(
+            f"cannot verify TLS for {camera.display_name} RTSPS stream: {protect.outcome(err)}"
+        ) from None
     player = await spawn_player(list(config.player), title, url)
     focus = asyncio.create_task(_focus_when_mapped(player.pid))
     exited = asyncio.create_task(player.wait())
