@@ -31,6 +31,8 @@ AUTH_BACKOFF = 60.0
 NETWORK_SETTLE = 2.0
 EVENT_IMAGES_KEPT = 50
 ENDED_REMEMBERED = 256
+EVENT_QUEUE_MAX = 16
+EVENT_WORKERS = 3
 DEFAULT_NOTIFY = ["person", "vehicle", "package", "ring"]
 
 
@@ -166,6 +168,28 @@ class Connection:
     warmer: private_api.Warmer | None = None
 
 
+@dataclass
+class _NotifyJob:
+    generation: int
+    event_id: str
+    camera: str
+    camera_name: str
+    kinds: list[str]
+    start: int
+    image: str | None
+
+
+@dataclass
+class _EventJob:
+    generation: int
+    connection: Connection
+    client: protect.Protect
+    event_id: str
+    event: OpenEvent
+    camera_name: str
+    desktop: bool
+
+
 class Daemon:
     def __init__(self, live_argv: list[str], out=None):
         self.live_argv = live_argv  # how to start `sauron live`: [python, bin/sauron, "live"]
@@ -191,6 +215,14 @@ class Daemon:
         self.notifier = Notifier(live_argv)
         self.setup = onboarding.Onboarding(self.config_path, self._setup_saved)
         self.background: set[asyncio.Task] = set()
+        self._notify_queue: OrderedDict[str, _NotifyJob] = OrderedDict()
+        self._notify_worker: asyncio.Task | None = None
+        self._snapshot_queue: OrderedDict[str, _EventJob] = OrderedDict()
+        self._snapshot_workers: set[asyncio.Task] = set()
+        self._dropped_notifies = False
+        self._dropped_snapshots = False
+        self._refetch_task: asyncio.Task | None = None
+        self._refetch_pending: tuple[int, protect.Protect] | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
 
     # ---- output -------------------------------------------------------------------------
@@ -243,6 +275,7 @@ class Daemon:
             self.spawn(self._watch_resume())
 
     async def stop(self) -> None:
+        self._clear_event_queues()
         if self.connection:
             self.connection.task.cancel()
             await asyncio.gather(self.connection.task, return_exceptions=True)
@@ -282,6 +315,7 @@ class Daemon:
         if previous:
             previous.task.cancel()
         self.generation += 1
+        self._clear_event_queues()
         self.publish(self.events.end_all(now_ms()))
         if why == "config":
             private_api.forget_session()
@@ -476,51 +510,108 @@ class Daemon:
             if change.notify:
                 self.event_actions(change.id, event)
 
+    def _clear_event_queues(self) -> None:
+        self._notify_queue.clear()
+        self._snapshot_queue.clear()
+        self._dropped_notifies = False
+        self._dropped_snapshots = False
+        self._refetch_pending = None
+
     def event_actions(self, event_id: str, event: OpenEvent) -> None:
         """Notification first, then the snapshot and the notification again with the image;
-        detached so the `event` line is never delayed."""
+        queued with bounded concurrency so event bursts never pile up unbounded tasks or block
+        alerts behind slow snapshots."""
         connection = self.connection
         if connection is None or connection.client is None:
             return
-        self.spawn(self._event_job(connection, connection.client, event_id, _copy(event),
-                                   self.camera_name(event.camera), self.filter.desktop))
+        copied = _copy(event)
+        camera_name = self.camera_name(copied.camera)
+        desktop = self.filter.desktop
+        if desktop:
+            previous = self.events_dir / f"{event_id}.jpg"
+            self._enqueue_notify(_NotifyJob(
+                self.generation, event_id, copied.camera, camera_name,
+                list(copied.kinds), copied.start, str(previous) if previous.exists() else None,
+            ))
+        self._enqueue_snapshot(_EventJob(
+            self.generation, connection, connection.client, event_id, copied, camera_name, desktop,
+        ))
 
-    async def _event_job(self, connection: Connection, client, event_id: str, event: OpenEvent,
-                         camera_name: str, desktop: bool) -> None:
-        async def notify(image):
-            try:
-                await self.notifier.notify(event_id, event.camera, camera_name, event.kinds,
-                                           event.start, str(image) if image else None)
-            except RuntimeError as err:
-                self.log("warn", f"notification: {err}")
+    def _enqueue_notify(self, job: _NotifyJob) -> None:
+        existing = self._notify_queue.pop(job.event_id, None)
+        if existing is not None and job.image is None:
+            job.image = existing.image
+        while len(self._notify_queue) >= EVENT_QUEUE_MAX:
+            self._notify_queue.popitem(last=False)
+            if not self._dropped_notifies:
+                self._dropped_notifies = True
+                self.log("warn", f"notification queue full ({EVENT_QUEUE_MAX}); dropping oldest alerts")
+        self._notify_queue[job.event_id] = job
+        if self._notify_worker is None or self._notify_worker.done():
+            self._notify_worker = self.spawn(self._drain_notifies())
 
-        async def first():
-            if desktop:
-                # An update (kinds grew) keeps the image the earlier notification shows.
-                previous = self.events_dir / f"{event_id}.jpg"
-                await notify(previous if previous.exists() else None)
+    async def _drain_notifies(self) -> None:
+        try:
+            while self._notify_queue:
+                _, job = self._notify_queue.popitem(last=False)
+                if not self._notify_queue:
+                    self._dropped_notifies = False
+                if job.generation != self.generation:
+                    continue
+                try:
+                    await self.notifier.notify(
+                        job.event_id, job.camera, job.camera_name, job.kinds, job.start, job.image
+                    )
+                except RuntimeError as err:
+                    self.log("warn", f"notification: {err}")
+        finally:
+            self._notify_worker = None
 
-        async def snapshot():
-            try:
-                image = await self.store_snapshot(client, event.camera, event_id)
-            except Exception as err:  # noqa: BLE001
-                self.snapshot_failed(event.camera, err)
-                return None
-            try:
-                _prune_event_images(self.events_dir)
-            except OSError as err:
-                self.log("error", f"pruning event images: {err}")
-            return image
+    def _enqueue_snapshot(self, job: _EventJob) -> None:
+        self._snapshot_queue.pop(job.event_id, None)
+        while len(self._snapshot_queue) >= EVENT_QUEUE_MAX:
+            self._snapshot_queue.popitem(last=False)
+            if not self._dropped_snapshots:
+                self._dropped_snapshots = True
+                self.log("warn", f"event snapshot queue full ({EVENT_QUEUE_MAX}); dropping oldest snapshots")
+        self._snapshot_queue[job.event_id] = job
+        if len(self._snapshot_workers) < EVENT_WORKERS:
+            task = self.spawn(self._drain_snapshots())
+            self._snapshot_workers.add(task)
+            task.add_done_callback(self._snapshot_workers.discard)
 
-        _, image = await asyncio.gather(first(), snapshot())
-        if not desktop:
+    async def _drain_snapshots(self) -> None:
+        while self._snapshot_queue:
+            _, job = self._snapshot_queue.popitem(last=False)
+            if not self._snapshot_queue:
+                self._dropped_snapshots = False
+            if not self._current(job.generation) or self.connection.client is not job.client:
+                continue
+            await self._run_event_snapshot(job)
+
+    async def _run_event_snapshot(self, job: _EventJob) -> None:
+        try:
+            image = await self.store_snapshot(job.client, job.event.camera, job.event_id)
+        except Exception as err:  # noqa: BLE001
+            self.snapshot_failed(job.event.camera, err)
+            return
+        try:
+            _prune_event_images(self.events_dir)
+        except OSError as err:
+            self.log("error", f"pruning event images: {err}")
+        if not job.desktop or not self._current(job.generation):
             return
         if image:
-            await notify(image)
+            current = self.events.open.get(job.event_id)
+            kinds = list(current.kinds) if current else list(job.event.kinds)
+            self._enqueue_notify(_NotifyJob(
+                job.generation, job.event_id, job.event.camera, job.camera_name,
+                kinds, job.event.start, str(image),
+            ))
         # A click on the notification opens live video: have a session ready for it.
-        if connection.warmer:
+        if job.connection.warmer:
             try:
-                await connection.warmer.warm(client)
+                await job.connection.warmer.warm(job.client)
             except Exception as err:  # noqa: BLE001
                 self.log("warn", f"instant live: {err}")
 
@@ -581,6 +672,7 @@ class Daemon:
                 finally:
                     if self._current(generation):
                         self.connection.client = None
+                        self._clear_event_queues()
                         self.publish(self.events.end_all(now_ms()))
                     await client.close()
                 full = f"{client.address}: {failure}"
@@ -659,7 +751,21 @@ class Daemon:
             if action == "update":
                 self.patch_camera(item)
             elif action in ("add", "remove"):
-                self.spawn(self._refetch_cameras(generation, client))
+                self._schedule_refetch_cameras(generation, client)
+
+    def _schedule_refetch_cameras(self, generation: int, client) -> None:
+        self._refetch_pending = (generation, client)
+        if self._refetch_task is None or self._refetch_task.done():
+            self._refetch_task = self.spawn(self._drain_refetch_cameras())
+
+    async def _drain_refetch_cameras(self) -> None:
+        try:
+            while self._refetch_pending is not None:
+                generation, client = self._refetch_pending
+                self._refetch_pending = None
+                await self._refetch_cameras(generation, client)
+        finally:
+            self._refetch_task = None
 
     async def _refetch_cameras(self, generation, client) -> None:
         try:

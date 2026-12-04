@@ -99,6 +99,60 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await net.open_stream(net.Endpoint("http", "127.0.0.1", self.mock.port), None, 1)
 
+    async def test_request_timeout_includes_waiting_for_pool_permit(self):
+        client = net.HttpClient(self.endpoint, support.pin())
+        started = 0
+        all_busy = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_request(method, target, headers, body):
+            nonlocal started
+            started += 1
+            if started == net.POOL_SIZE:
+                all_busy.set()
+            await release.wait()
+            return net.Response(200, [], b"ok")
+
+        client._request = slow_request
+        holders = [asyncio.create_task(client.request("GET", "/", timeout=5)) for _ in range(net.POOL_SIZE)]
+        await asyncio.wait_for(all_busy.wait(), 2)
+        with self.assertRaisesRegex(net.TransportError, "no answer within 0.05s"):
+            await asyncio.wait_for(client.request("GET", "/", timeout=0.05), 1)
+        release.set()
+        await asyncio.gather(*holders)
+        self.assertEqual(client._active, 0)
+        await client.close()
+
+    async def test_request_rejects_when_waiter_queue_is_full(self):
+        for bad in (-1, True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                net.HttpClient(self.endpoint, support.pin(), max_waiters=bad)
+
+        client = net.HttpClient(self.endpoint, support.pin(), max_waiters=1)
+        started = 0
+        all_busy = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_request(method, target, headers, body):
+            nonlocal started
+            started += 1
+            if started == net.POOL_SIZE:
+                all_busy.set()
+            await release.wait()
+            return net.Response(200, [], b"ok")
+
+        client._request = slow_request
+        holders = [asyncio.create_task(client.request("GET", "/", timeout=5)) for _ in range(net.POOL_SIZE)]
+        await asyncio.wait_for(all_busy.wait(), 2)
+        waiter = asyncio.create_task(client.request("GET", "/", timeout=5))
+        await asyncio.sleep(0)
+        with self.assertRaisesRegex(net.TransportError, "too many queued HTTP requests"):
+            await client.request("GET", "/", timeout=5)
+        release.set()
+        await asyncio.gather(*holders, waiter)
+        self.assertEqual(client._active, 0)
+        await client.close()
+
 
 class PinMismatchTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
