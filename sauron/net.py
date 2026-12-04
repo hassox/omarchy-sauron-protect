@@ -27,6 +27,7 @@ READ_SIZE = 64 * 1024
 MAX_BODY = 32 * 1024 * 1024
 POOL_IDLE = 60.0
 POOL_SIZE = 4
+MAX_HTTP_WAITERS = 32
 
 
 class TransportError(Exception):
@@ -231,13 +232,23 @@ class HttpClient:
     """HTTP/1.1 to one endpoint, with a few kept-alive connections. Redirects are returned, never
     followed: they would carry the API key or a login body past the checked console."""
 
-    def __init__(self, endpoint: Endpoint, pin: bytes | None, connect_timeout: float = 3.0):
+    def __init__(
+        self,
+        endpoint: Endpoint,
+        pin: bytes | None,
+        connect_timeout: float = 3.0,
+        max_waiters: int = MAX_HTTP_WAITERS,
+    ):
+        if isinstance(max_waiters, bool) or not isinstance(max_waiters, int) or max_waiters < 0:
+            raise ValueError("max_waiters must be a non-negative integer")
         self.endpoint = endpoint
         self.pin = pin
         self.connect_timeout = connect_timeout
+        self.max_waiters = max_waiters
         self.peer_leaf: bytes | None = None
         self._idle: list[_Conn] = []
         self._permits = asyncio.Semaphore(POOL_SIZE)
+        self._active = 0
 
     async def request(
         self,
@@ -247,12 +258,17 @@ class HttpClient:
         body: bytes | None = None,
         timeout: float = 20.0,
     ) -> Response:
-        async with self._permits:
-            try:
-                async with asyncio.timeout(timeout):
+        if self._active >= POOL_SIZE + self.max_waiters:
+            raise TransportError("too many queued HTTP requests")
+        self._active += 1
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._permits:
                     return await self._request(method, target, headers or [], body)
-            except TimeoutError as err:
-                raise TransportError(f"no answer within {timeout:g}s") from err
+        except TimeoutError as err:
+            raise TransportError(f"no answer within {timeout:g}s") from err
+        finally:
+            self._active -= 1
 
     async def _request(self, method, target, headers, body) -> Response:
         conn, reused = self._take()

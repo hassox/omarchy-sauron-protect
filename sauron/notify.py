@@ -9,6 +9,7 @@ from collections import OrderedDict
 
 # Notification ids remembered for in-place replacement.
 REMEMBERED_IDS = 64
+NOTIFY_TIMEOUT = 5.0
 # Nerd Font glyph shown by the Omarchy notification daemon.
 GLYPH = "\U000f0208"
 
@@ -64,7 +65,16 @@ class Notifier:
                     stderr=asyncio.subprocess.PIPE)
             except OSError as err:
                 raise RuntimeError(f"cannot run notify-send: {err.strerror or err}") from None
-            stdout, stderr = await process.communicate()
+            try:
+                async with asyncio.timeout(NOTIFY_TIMEOUT):
+                    stdout, stderr = await process.communicate()
+            except TimeoutError:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+                raise RuntimeError(f"notify-send timed out after {NOTIFY_TIMEOUT:g}s") from None
             if process.returncode != 0:
                 raise RuntimeError(f"notify-send failed: {stderr.decode(errors='replace').strip()}")
             try:

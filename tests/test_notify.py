@@ -1,5 +1,7 @@
+import asyncio
 import json
 import unittest
+from unittest import mock
 
 from tests import support  # noqa: F401
 from sauron import notify
@@ -53,6 +55,24 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(argv[separator + 1], "Person · --evil")
         self.assertEqual(len(argv), separator + 3)
         self.assertFalse(any("--evil" in arg for arg in argv[:separator]))
+
+
+class TimeoutTest(unittest.IsolatedAsyncioTestCase):
+    async def test_notify_times_out_and_kills_stuck_process(self):
+        hang = asyncio.Event()
+        exited = asyncio.Event()
+        proc = mock.MagicMock()
+        proc.communicate = mock.AsyncMock(side_effect=hang.wait)
+        proc.kill.side_effect = exited.set
+        proc.wait = mock.AsyncMock(side_effect=exited.wait)
+        notifier = notify.Notifier(LIVE_ARGV)
+        with (
+            mock.patch.object(notify, "NOTIFY_TIMEOUT", 0.05),
+            mock.patch.object(asyncio, "create_subprocess_exec", mock.AsyncMock(return_value=proc)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "notify-send timed out"):
+                await notifier.notify("ev", "cam1", "Porch", ["person"], MS)
+        proc.kill.assert_called_once()
 
 
 if __name__ == "__main__":

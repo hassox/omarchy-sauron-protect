@@ -1,9 +1,14 @@
 """The daemon's event state machine: what Protect's frames turn into."""
 
+import asyncio
 import unittest
+from contextlib import ExitStack
+from unittest import mock
 
-from tests import support  # noqa: F401
-from sauron.daemon import ENDED_REMEMBERED, EVENT_TTL, Events, Filter
+from tests import fakes, support  # noqa: F401
+from sauron import daemon as daemon_mod, protect
+from sauron.config import Config
+from sauron.daemon import ENDED_REMEMBERED, EVENT_TTL, Events, Filter, OpenEvent
 
 CAMERAS = {"cam-a", "cam-b"}
 
@@ -97,6 +102,153 @@ class EventsTest(unittest.TestCase):
         rest = h.events.end_all(9500)
         self.assertEqual([(c.id, c.forced) for c in rest], [("young", True)])
         self.assertEqual(h.events.open, {})
+
+
+class EventQueueTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.env = fakes.Environment(self.stack)
+        self.out = fakes.Output()
+        self.daemon = daemon_mod.Daemon(["sauron-live"], out=self.out)
+        self.daemon.snap_dir.mkdir(parents=True, exist_ok=True)
+        self.daemon.events_dir.mkdir(parents=True, exist_ok=True)
+        self.daemon.generation = 1
+        self.client = mock.MagicMock()
+        self.connection = daemon_mod.Connection(
+            Config(host="127.0.0.1", fallback_hosts=(), pin=None, api_key="mock"),
+            mock.MagicMock(),
+            asyncio.Event(),
+            client=self.client,
+        )
+        self.daemon.connection = self.connection
+        self.daemon.cameras["cam-a"] = daemon_mod.Cam(
+            protect.Camera("cam-a", name="Driveway"), ["person"], 0, str(self.daemon.snap_dir / "cam-a.jpg")
+        )
+
+    async def asyncTearDown(self):
+        self.daemon.connection = None
+        await self.daemon.stop()
+        self.stack.close()
+
+    async def test_event_burst_bounds_queues_workers_drops_oldest_and_keeps_alerts_unblocked(self):
+        release = asyncio.Event()
+        active = 0
+        peak = 0
+        snapped: list[str] = []
+        notified: list[tuple[str, str | None]] = []
+
+        async def slow_snapshot(client, camera, event_id):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await release.wait()
+                snapped.append(event_id)
+                path = self.daemon.events_dir / f"{event_id}.jpg"
+                path.write_bytes(b"jpg")
+                return path
+            finally:
+                active -= 1
+
+        async def record_notify(event_id, camera_id, camera_name, kinds, start_ms, image=None):
+            notified.append((event_id, image))
+
+        self.daemon.store_snapshot = slow_snapshot
+        self.daemon.notifier.notify = record_notify
+
+        with (
+            mock.patch.object(daemon_mod, "EVENT_QUEUE_MAX", 4),
+            mock.patch.object(daemon_mod, "EVENT_WORKERS", 2),
+        ):
+            for i in range(20):
+                event = OpenEvent("cam-a", "smartDetectZone", ["person"], 1000 + i, float(i))
+                self.daemon.event_actions(f"e{i}", event)
+                self.assertLessEqual(len(self.daemon._notify_queue), 4)
+                self.assertLessEqual(len(self.daemon._snapshot_queue), 4)
+                self.assertLessEqual(len(self.daemon._snapshot_workers), 2)
+
+            self.assertEqual(list(self.daemon._notify_queue), ["e16", "e17", "e18", "e19"])
+            self.assertEqual(list(self.daemon._snapshot_queue), ["e16", "e17", "e18", "e19"])
+            warn_messages = [m["message"] for m in self.out.of("log") if m["level"] == "warn"]
+            self.assertEqual(len([m for m in warn_messages if "notification queue full" in m]), 1)
+            self.assertEqual(len([m for m in warn_messages if "event snapshot queue full" in m]), 1)
+
+            for _ in range(10):
+                await asyncio.sleep(0)
+            self.assertEqual(notified, [(f"e{i}", None) for i in range(16, 20)])
+            self.assertEqual(snapped, [])
+            self.assertEqual(peak, 2)
+
+            release.set()
+            while self.daemon.background:
+                await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
+
+        self.assertEqual(peak, 2)
+        self.assertEqual(sorted(snapped), ["e16", "e17", "e18", "e19"])
+        self.assertEqual(len(self.daemon._snapshot_workers), 0)
+        self.assertIsNone(self.daemon._notify_worker)
+        image_updates = {eid for eid, img in notified if img is not None}
+        self.assertEqual(image_updates, {"e16", "e17", "e18", "e19"})
+
+    async def test_duplicate_event_updates_coalesce_and_preserve_image(self):
+        notified: list[tuple[str, list[str], str | None]] = []
+
+        async def record_notify(event_id, camera_id, camera_name, kinds, start_ms, image=None):
+            notified.append((event_id, list(kinds), image))
+
+        self.daemon.notifier.notify = record_notify
+        self.daemon._enqueue_notify(
+            daemon_mod._NotifyJob(1, "e1", "cam-a", "Driveway", ["person"], 1000, "/tmp/e1.jpg")
+        )
+        self.daemon._enqueue_notify(
+            daemon_mod._NotifyJob(1, "e1", "cam-a", "Driveway", ["person", "vehicle"], 1000, None)
+        )
+        self.assertEqual(len(self.daemon._notify_queue), 1)
+        await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
+        self.assertEqual(notified, [("e1", ["person", "vehicle"], "/tmp/e1.jpg")])
+
+    async def test_camera_refetch_burst_coalesces_to_one_in_flight_task(self):
+        first_started = asyncio.Event()
+        release = asyncio.Event()
+        active = 0
+        peak = 0
+        calls = 0
+
+        async def cameras():
+            nonlocal active, peak, calls
+            active += 1
+            peak = max(peak, active)
+            calls += 1
+            first_started.set()
+            try:
+                if calls == 1:
+                    await release.wait()
+                return [protect.Camera("cam-a", name="Driveway")]
+            finally:
+                active -= 1
+
+        self.client.cameras = cameras
+        self.daemon._schedule_refetch_cameras(1, self.client)
+        await asyncio.wait_for(first_started.wait(), 2)
+        for _ in range(10):
+            self.daemon._schedule_refetch_cameras(1, self.client)
+        release.set()
+        await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
+        self.assertEqual(peak, 1)
+        self.assertEqual(calls, 2)
+
+    async def test_clear_event_queues_drops_pending_jobs(self):
+        notified = []
+        snapped = []
+        self.daemon.notifier.notify = mock.AsyncMock(side_effect=lambda *a: notified.append(a))
+        self.daemon.store_snapshot = mock.AsyncMock(side_effect=lambda *a: snapped.append(a))
+        event = OpenEvent("cam-a", "smartDetectZone", ["person"], 1000, 1.0)
+        self.daemon.event_actions("e1", event)
+        self.daemon.generation += 1
+        self.daemon._clear_event_queues()
+        await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
+        self.assertEqual(notified, [])
+        self.assertEqual(snapped, [])
 
 
 if __name__ == "__main__":
