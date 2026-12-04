@@ -96,7 +96,7 @@ class Endpoint:
         return host if self.port == 443 else f"{host}:{self.port}"
 
 
-def _context(verify: bool) -> ssl.SSLContext:
+def _context(verify: bool, alpn: bool = True) -> ssl.SSLContext:
     if verify:
         context = ssl.create_default_context()
     else:
@@ -106,19 +106,26 @@ def _context(verify: bool) -> ssl.SSLContext:
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.set_alpn_protocols(["http/1.1"])
+    if alpn:
+        context.set_alpn_protocols(["http/1.1"])
     return context
 
 
 _PINNED = _context(False)
+_PINNED_RAW = _context(False, alpn=False)
 _TRUSTED: ssl.SSLContext | None = None
+_TRUSTED_RAW: ssl.SSLContext | None = None
 
 
-def _trusted() -> ssl.SSLContext:
-    global _TRUSTED
-    if _TRUSTED is None:
-        _TRUSTED = _context(True)
-    return _TRUSTED
+def _trusted(alpn: bool = True) -> ssl.SSLContext:
+    global _TRUSTED, _TRUSTED_RAW
+    if alpn:
+        if _TRUSTED is None:
+            _TRUSTED = _context(True, alpn=True)
+        return _TRUSTED
+    if _TRUSTED_RAW is None:
+        _TRUSTED_RAW = _context(True, alpn=False)
+    return _TRUSTED_RAW
 
 
 async def _connect(endpoint: Endpoint, context: ssl.SSLContext | None, timeout: float):
@@ -147,9 +154,9 @@ def _describe_os_error(err: BaseException) -> str:
     return str(err) or type(err).__name__
 
 
-async def _leaf_of(endpoint: Endpoint, timeout: float) -> bytes:
+async def _leaf_of(endpoint: Endpoint, timeout: float, alpn: bool = True) -> bytes:
     """The certificate the peer presents, read without verifying it and without sending HTTP."""
-    _, writer = await _connect(endpoint, _PINNED, timeout)
+    _, writer = await _connect(endpoint, _PINNED if alpn else _PINNED_RAW, timeout)
     try:
         return writer.get_extra_info("ssl_object").getpeercert(binary_form=True) or b""
     finally:
@@ -165,20 +172,20 @@ async def _close(writer: asyncio.StreamWriter) -> None:
         pass
 
 
-async def open_stream(endpoint: Endpoint, pin: bytes | None, timeout: float):
+async def open_stream(endpoint: Endpoint, pin: bytes | None, timeout: float, alpn: bool = True):
     """A TLS connection to `endpoint` whose certificate is the pinned one, or is publicly trusted
     when there is no pin. Raises `Rejection` (carrying the leaf) before anything is written."""
     if endpoint.scheme != "https":
         raise ValueError(f"unsupported scheme {endpoint.scheme!r}: TLS is required")
     if pin is not None:
-        reader, writer = await _connect(endpoint, _PINNED, timeout)
+        reader, writer = await _connect(endpoint, _PINNED if alpn else _PINNED_RAW, timeout)
         leaf = writer.get_extra_info("ssl_object").getpeercert(binary_form=True) or b""
         if not leaf or sha256(leaf) != pin:
             await _close(writer)
             raise Rejection("mismatch", leaf)
         return reader, writer
     try:
-        reader, writer = await _connect(endpoint, _trusted(), timeout)
+        reader, writer = await _connect(endpoint, _trusted(alpn=alpn), timeout)
     except ssl.SSLCertVerificationError as err:
         reason = err.verify_message or str(err)
     else:
@@ -187,8 +194,15 @@ async def open_stream(endpoint: Endpoint, pin: bytes | None, timeout: float):
             await _close(writer)
             raise TransportError("console presented no certificate")
         return reader, writer
-    leaf = await _leaf_of(endpoint, timeout)
+    leaf = await _leaf_of(endpoint, timeout, alpn=alpn)
     raise Rejection("untrusted", leaf, reason)
+
+
+async def verify_tls(host: str, port: int, pin: bytes | None, timeout: float) -> None:
+    """Completes a TLS handshake against `host:port` and validates its certificate without sending
+    any application bytes."""
+    _, writer = await open_stream(Endpoint("https", host, port), pin, timeout, alpn=False)
+    await _close(writer)
 
 
 # ---------------------------------------------------------------------------------------- HTTP

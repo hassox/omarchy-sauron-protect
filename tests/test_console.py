@@ -3,6 +3,7 @@
 import json
 import unittest
 from contextlib import ExitStack
+from unittest import mock
 
 from tests import fakes, support
 from sauron import net, private_api, protect
@@ -65,8 +66,23 @@ class ProtectTest(unittest.IsolatedAsyncioTestCase):
     async def test_stream_url_is_created_and_pointed_at_the_console(self):
         client, _ = await protect.connect(config(self.mock, live_quality="medium"))
         url = await client.stream_url("cam-back", "medium")
-        self.assertEqual(protect.fixup_stream_url(url, client.hostname),
-                         "rtsps://127.0.0.1:7441/cam-back-medium")
+        self.assertEqual(url, "rtsps://127.0.0.1:7441/cam-back-medium")
+        await client.close()
+
+    async def test_stream_url_rejects_plaintext_rtsp(self):
+        client, _ = await protect.connect(config(self.mock, live_quality="medium"))
+        with mock.patch.object(
+            client, "_json", mock.AsyncMock(return_value={"medium": "rtsp://10.0.0.5:7447/cam-back-secret"})
+        ):
+            with self.assertRaisesRegex(protect.BadResponse, "rtsps://"):
+                await client.stream_url("cam-back", "medium")
+        with mock.patch.object(
+            client,
+            "_json",
+            mock.AsyncMock(side_effect=[{}, {"medium": "rtsp://10.0.0.5:7447/cam-back-secret"}]),
+        ):
+            with self.assertRaisesRegex(protect.BadResponse, "rtsps://"):
+                await client.stream_url("cam-back", "medium")
         await client.close()
 
 

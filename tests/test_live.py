@@ -1,7 +1,10 @@
+import asyncio
 import unittest
+from unittest import mock
 
 from tests import support  # noqa: F401
-from sauron import live
+from sauron import live, protect
+from sauron.config import Config
 from sauron.live import AUDIO, BEGIN, END, INIT, MDAT, MOOF, TIMESTAMP, VIDEO
 
 
@@ -70,7 +73,14 @@ class PlayerCommandTest(unittest.TestCase):
         self.assertTrue(url_on_stdin)
         # Any local user can read a process's argv, and the URL carries the camera's token.
         self.assertFalse(any("aBcToKeN123" in arg for arg in argv), argv)
+        self.assertIn("--tls-verify=yes", argv)
+        self.assertIn("--rtsp-transport=tcp", argv)
         self.assertIn("--playlist=-", argv)
+
+    def test_player_command_rejects_plaintext_rtsp(self):
+        for bad in ("rtsp://192.0.2.10:7447/tok", "http://192.0.2.10/tok"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "rtsps://"):
+                live.player_command(["mpv"], "Sauron", bad)
 
     def test_other_players_get_the_url_as_an_argument(self):
         argv, url_on_stdin = live.player_command(["vlc"], "Sauron", URL)
@@ -81,6 +91,56 @@ class PlayerCommandTest(unittest.TestCase):
         argv, url_on_stdin = live.player_command(["mpv"], "Sauron", None)
         self.assertFalse(url_on_stdin)
         self.assertEqual(argv, ["mpv", "--title=Sauron", "-"])
+
+
+class RtspsTlsTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.received = bytearray()
+
+        async def serve(reader, writer):
+            try:
+                while data := await reader.read(4096):
+                    self.received.extend(data)
+            except (ConnectionError, OSError):
+                pass
+            writer.close()
+
+        self.server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=support.server_tls())
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self):
+        self.server.close()
+        await self.server.wait_closed()
+
+    async def test_rtsps_rejects_mismatched_certificate_before_spawning_player(self):
+        cfg = Config(host="127.0.0.1", fallback_hosts=(), pin=bytes(32), api_key="mock")
+        client = mock.AsyncMock()
+        client.hostname = "127.0.0.1"
+        client.stream_url.return_value = f"rtsps://127.0.0.1:{self.port}/secret-tok"
+        camera = protect.Camera("cam-1", name="Driveway")
+        spawn = mock.AsyncMock()
+        with mock.patch.object(live, "spawn_player", spawn):
+            with self.assertRaisesRegex(RuntimeError, "certificate mismatch"):
+                await live.rtsps(cfg, client, camera, "Sauron · Driveway")
+        spawn.assert_not_called()
+        self.assertEqual(bytes(self.received), b"")
+
+    async def test_rtsps_spawns_player_when_certificate_matches_pin(self):
+        cfg = Config(host="127.0.0.1", fallback_hosts=(), pin=support.pin(), api_key="mock")
+        client = mock.AsyncMock()
+        client.hostname = "127.0.0.1"
+        url = f"rtsps://127.0.0.1:{self.port}/secret-tok"
+        client.stream_url.return_value = url
+        camera = protect.Camera("cam-1", name="Driveway")
+        proc = mock.MagicMock(pid=12345)
+        proc.wait = mock.AsyncMock(return_value=0)
+        spawn = mock.AsyncMock(return_value=proc)
+        with mock.patch.object(live, "spawn_player", spawn), mock.patch.object(
+            live, "_focus_when_mapped", mock.AsyncMock()
+        ):
+            await live.rtsps(cfg, client, camera, "Sauron · Driveway")
+        spawn.assert_awaited_once_with(list(cfg.player), "Sauron · Driveway", url)
+        self.assertEqual(bytes(self.received), b"")
 
 
 if __name__ == "__main__":
