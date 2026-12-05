@@ -127,7 +127,10 @@ class Events:
         if not isinstance(event_id, str) or not _safe_id(event_id) or event_id in self.ended:
             return changes
         types = item.get("smartDetectTypes")
-        end = item.get("end") if isinstance(item.get("end"), int) else None
+        raw_end = item.get("end")
+        if raw_end is not None and not event_log.valid_timestamp_ms(raw_end, event_log.MIN_EVENT_MS):
+            return changes
+        end = raw_end
         if event_id in self.open:
             event = self.open[event_id]
             if isinstance(types, list):
@@ -144,7 +147,11 @@ class Events:
 
         # Unseen id: an `add`, or a born-closed `update` carrying the complete event.
         event_type, start, camera = item.get("type"), item.get("start"), item.get("device")
-        if not (isinstance(event_type, str) and isinstance(start, int) and isinstance(camera, str)):
+        if not (
+            isinstance(event_type, str)
+            and event_log.valid_timestamp_ms(start, event_log.MIN_EVENT_MS)
+            and isinstance(camera, str)
+        ):
             return changes
         if action not in ("add", "update") or (action == "update" and end is None):
             return changes
@@ -152,7 +159,7 @@ class Events:
             return changes
         event = OpenEvent(camera, event_type, event_log.event_kinds(event_type, types), start, now)
         if end is None:
-            evict_end = start if wall_ms is None else wall_ms
+            evict_end = wall_ms if event_log.valid_timestamp_ms(wall_ms, event_log.MIN_EVENT_MS) else start
             while len(self.open) >= self.max_open:
                 oldest_id = next(iter(self.open))
                 changes += self._end(oldest_id, evict_end, True)
@@ -218,6 +225,7 @@ class Connection:
 @dataclass
 class _NotifyJob:
     generation: int
+    notify_epoch: int
     event_id: str
     camera: str
     camera_name: str
@@ -229,6 +237,7 @@ class _NotifyJob:
 @dataclass
 class _EventJob:
     generation: int
+    notify_epoch: int
     connection: Connection
     client: protect.Protect
     event_id: str
@@ -247,6 +256,7 @@ class Daemon:
         self.config_path = config_mod.config_path()
         self.config_mtime: float | None = None
         self.generation = 0
+        self._notify_epoch = 0
         self.connection: Connection | None = None
         self.status: tuple = ("connecting", None, None, None)
         self.cameras: dict[str, Cam] = {}
@@ -405,12 +415,24 @@ class Daemon:
             return
         name = command["cmd"]
         if name == "filter":
+            was_desktop = self.filter.desktop
             if isinstance(command.get("notify"), list):
                 self.filter.notify = [k for k in command["notify"] if isinstance(k, str)]
             if isinstance(command.get("cameras"), list):
                 self.filter.cameras = [c for c in command["cameras"] if isinstance(c, str)]
             if isinstance(command.get("desktop"), bool):
                 self.filter.desktop = command["desktop"]
+            if not self.filter.desktop:
+                if was_desktop:
+                    self._notify_epoch += 1
+                self._notify_queue.clear()
+                self._dropped_notifies = False
+            else:
+                for event_id, job in list(self._notify_queue.items()):
+                    if not self.filter.matches(job.camera, job.kinds):
+                        self._notify_queue.pop(event_id, None)
+                if not self._notify_queue:
+                    self._dropped_notifies = False
         elif name == "watch":
             self._set_watch(command.get("on") is True, command.get("interval"))
         elif name == "snapshot":
@@ -531,6 +553,7 @@ class Daemon:
         if snap is None or (event is not None and image is None):
             raise ValueError("refusing unsafe id in file name")
         jpeg = await client.snapshot(camera, False)
+        protect.validate_jpeg(jpeg)
         _write_atomic(snap, jpeg)
         if image is not None:
             _write_atomic(image, jpeg)
@@ -558,9 +581,14 @@ class Daemon:
                        "type": event.event_type, "kinds": event.kinds, "match": matched,
                        "start": event.start, "end": change.end})
             if self.event_log and change.phase != "update":
-                self.writer.write(self.event_log, event_log.camera_line(
-                    change.phase, change.id, self.camera_name(event.camera), event.camera,
-                    event.event_type, event.kinds, event.start, change.end, matched, change.forced))
+                try:
+                    line = event_log.camera_line(
+                        change.phase, change.id, self.camera_name(event.camera), event.camera,
+                        event.event_type, event.kinds, event.start, change.end, matched, change.forced)
+                except (ValueError, OverflowError, OSError) as err:
+                    self.log("warn", f"event log: {err}")
+                else:
+                    self.writer.write(self.event_log, line)
             if change.notify:
                 self.event_actions(change.id, event)
 
@@ -570,6 +598,9 @@ class Daemon:
         self._dropped_notifies = False
         self._dropped_snapshots = False
         self._refetch_pending = None
+
+    def _allows_notify(self, epoch: int, camera: str, kinds: list[str]) -> bool:
+        return epoch == self._notify_epoch and self.filter.desktop and self.filter.matches(camera, kinds)
 
     def event_actions(self, event_id: str, event: OpenEvent) -> None:
         """Notification first, then the snapshot and the notification again with the image;
@@ -584,18 +615,21 @@ class Daemon:
         copied = _copy(event)
         camera_name = self.camera_name(copied.camera)
         desktop = self.filter.desktop
+        epoch = self._notify_epoch
         if desktop:
             previous = _cache_path(self.events_dir, event_id)
             image = str(previous) if previous is not None and previous.is_file() else None
             self._enqueue_notify(_NotifyJob(
-                self.generation, event_id, copied.camera, camera_name,
+                self.generation, epoch, event_id, copied.camera, camera_name,
                 list(copied.kinds), copied.start, image,
             ))
         self._enqueue_snapshot(_EventJob(
-            self.generation, connection, connection.client, event_id, copied, camera_name, desktop,
+            self.generation, epoch, connection, connection.client, event_id, copied, camera_name, desktop,
         ))
 
     def _enqueue_notify(self, job: _NotifyJob) -> None:
+        if not self._allows_notify(job.notify_epoch, job.camera, job.kinds):
+            return
         existing = self._notify_queue.pop(job.event_id, None)
         if existing is not None and job.image is None:
             job.image = existing.image
@@ -614,7 +648,9 @@ class Daemon:
                 _, job = self._notify_queue.popitem(last=False)
                 if not self._notify_queue:
                     self._dropped_notifies = False
-                if job.generation != self.generation:
+                if job.generation != self.generation or not self._allows_notify(
+                    job.notify_epoch, job.camera, job.kinds
+                ):
                     continue
                 try:
                     await self.notifier.notify(
@@ -648,22 +684,37 @@ class Daemon:
             await self._run_event_snapshot(job)
 
     async def _run_event_snapshot(self, job: _EventJob) -> None:
+        save_event = (
+            job.event_id
+            if job.desktop and self._allows_notify(job.notify_epoch, job.event.camera, job.event.kinds)
+            else None
+        )
         try:
-            image = await self.store_snapshot(job.client, job.event.camera, job.event_id)
+            image = await self.store_snapshot(job.client, job.event.camera, save_event)
         except Exception as err:  # noqa: BLE001
             self.snapshot_failed(job.event.camera, err)
             return
-        try:
-            _prune_event_images(self.events_dir)
-        except OSError as err:
-            self.log("error", f"pruning event images: {err}")
-        if not job.desktop or not self._current(job.generation):
+        if image is not None:
+            try:
+                _prune_event_images(self.events_dir)
+            except OSError as err:
+                self.log("error", f"pruning event images: {err}")
+        current = self.events.open.get(job.event_id)
+        kinds = list(current.kinds) if current else list(job.event.kinds)
+        if (
+            not job.desktop
+            or not self._current(job.generation)
+            or not self._allows_notify(job.notify_epoch, job.event.camera, kinds)
+        ):
+            if image is not None:
+                try:
+                    image.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return
         if image:
-            current = self.events.open.get(job.event_id)
-            kinds = list(current.kinds) if current else list(job.event.kinds)
             self._enqueue_notify(_NotifyJob(
-                job.generation, job.event_id, job.event.camera, job.camera_name,
+                job.generation, job.notify_epoch, job.event_id, job.event.camera, job.camera_name,
                 kinds, job.event.start, str(image),
             ))
         # A click on the notification opens live video: have a session ready for it.
@@ -728,11 +779,13 @@ class Daemon:
                 except Exception as err:  # noqa: BLE001  any failure ends the session
                     failure = err
                 finally:
-                    if self._current(generation):
-                        self.connection.client = None
-                        self._clear_event_queues()
-                        self.publish(self.events.end_all(now_ms()))
-                    await client.close()
+                    try:
+                        if self._current(generation):
+                            self.connection.client = None
+                            self._clear_event_queues()
+                            self.publish(self.events.end_all(now_ms()))
+                    finally:
+                        await client.close()
                 full = f"{client.address}: {failure}"
                 if full != logged:
                     self.log("warn", full)

@@ -112,5 +112,60 @@ class ResolveTest(unittest.TestCase):
         self.assertEqual(error("back"), 'no camera matches "back"')
 
 
+def _make_jpeg(width: int, height: int, sof: int = 0xC0, extra_sof: bool = False) -> bytes:
+    sof_body = bytes([8]) + height.to_bytes(2, "big") + width.to_bytes(2, "big") + bytes([1, 1, 0x11, 0])
+    sof_seg = bytes([0xFF, sof]) + (len(sof_body) + 2).to_bytes(2, "big") + sof_body
+    sos_seg = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+    return b"\xff\xd8" + sof_seg + (sof_seg if extra_sof else b"") + sos_seg + b"\xff\xd9"
+
+
+class JpegValidationTest(unittest.TestCase):
+    def test_accepts_valid_baseline_and_progressive_jpegs(self):
+        import mock_protect
+
+        self.assertEqual(protect.validate_jpeg(mock_protect.PIXEL), (1, 1))
+        self.assertEqual(protect.validate_jpeg(_make_jpeg(3840, 2160)), (3840, 2160))
+        self.assertEqual(protect.validate_jpeg(_make_jpeg(1920, 1920, sof=0xC2)), (1920, 1920))
+
+    def test_rejects_non_jpeg_corrupt_and_oversized_images(self):
+        cases = [
+            b"",
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+            b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,
+            b"\xff\xd8\xff",
+            b"\xff\xd8\xff\xd9",
+            b"\xff\xd8\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00",
+            _make_jpeg(0, 100),
+            _make_jpeg(100, 0),
+            _make_jpeg(protect.SNAPSHOT_MAX_DIM + 1, 1),
+            _make_jpeg(1, protect.SNAPSHOT_MAX_DIM + 1),
+            _make_jpeg(4096, 2161),
+            _make_jpeg(64, 64, extra_sof=True),
+            _make_jpeg(64, 64, sof=0xC3),
+            _make_jpeg(64, 64, sof=0xC9),
+            b"\xff\xd8" + b"\xff\xfe\x00\x02" * 260 + _make_jpeg(8, 8)[2:],
+        ]
+        for raw in cases:
+            with self.subTest(size=len(raw), head=raw[:8]):
+                with self.assertRaises(protect.BadResponse):
+                    protect.validate_jpeg(raw)
+        with self.assertRaisesRegex(protect.BadResponse, "exceeds"):
+            protect.validate_jpeg(_make_jpeg(8, 8), max_bytes=10)
+
+    def test_snapshot_rejects_non_jpeg_content_type(self):
+        import asyncio
+        from unittest import mock
+        from sauron import net
+        from sauron.config import Config
+
+        cfg = Config(host="127.0.0.1", fallback_hosts=(), pin=bytes(32), api_key="mock")
+        client = protect.Protect(cfg, "127.0.0.1")
+        client.http.request = mock.AsyncMock(
+            return_value=net.Response(200, [(b"content-type", b"image/svg+xml")], _make_jpeg(8, 8))
+        )
+        with self.assertRaisesRegex(protect.BadResponse, "content type"):
+            asyncio.run(client.snapshot("cam-a"))
+
+
 if __name__ == "__main__":
     unittest.main()

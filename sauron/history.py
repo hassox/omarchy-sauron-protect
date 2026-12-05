@@ -81,12 +81,14 @@ class Pager:
 
 def _valid(event) -> bool:
     return (isinstance(event, dict) and isinstance(event.get("id"), str)
-            and isinstance(event.get("type"), str) and isinstance(event.get("start"), int))
+            and isinstance(event.get("type"), str)
+            and event_log.valid_timestamp_ms(event.get("start"), event_log.MIN_EVENT_MS))
 
 
 def line_for(event: dict, names: dict[str, str], everything: bool) -> dict | None:
     """The event-log shape for camera events; with `everything`, a looser one for the rest."""
-    end = event.get("end") if isinstance(event.get("end"), int) else None
+    raw_end = event.get("end")
+    end = raw_end if event_log.valid_timestamp_ms(raw_end, event_log.MIN_EVENT_MS) else None
     phase = "end" if end is not None else "start"
     camera_id = event.get("camera") if isinstance(event.get("camera"), str) else None
     camera = names.get(camera_id, camera_id) if camera_id else None

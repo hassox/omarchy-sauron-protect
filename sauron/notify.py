@@ -8,6 +8,8 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
+from . import event_log
+
 # Notification ids remembered for in-place replacement.
 REMEMBERED_IDS = 64
 NOTIFY_TIMEOUT = 5.0
@@ -31,6 +33,8 @@ def summary(kinds: list[str], camera: str) -> str:
 
 
 def local_hms(ms: int) -> str:
+    if not event_log.valid_timestamp_ms(ms):
+        raise ValueError(f"timestamp out of range: {ms!r}")
     return time.strftime("%H:%M:%S", time.localtime(ms // 1000))
 
 

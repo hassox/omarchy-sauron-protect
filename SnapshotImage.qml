@@ -69,6 +69,7 @@ Item {
       asynchronous: true
       cache: false
       smooth: true
+      sourceSize: Qt.size(960, 540)
       fillMode: Image.PreserveAspectCrop
       opacity: 0
       onStatusChanged: root.promote(a)
@@ -80,6 +81,7 @@ Item {
       asynchronous: true
       cache: false
       smooth: true
+      sourceSize: Qt.size(960, 540)
       fillMode: Image.PreserveAspectCrop
       opacity: 0
       onStatusChanged: root.promote(b)

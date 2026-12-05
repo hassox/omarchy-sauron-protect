@@ -7,15 +7,21 @@ from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from . import config as config_mod
-from . import net
+from . import event_log, net
 from .config import Config
 
 REQUEST_TIMEOUT = 20.0
 LIVENESS_TIMEOUT = 3.0
 SNAPSHOT_TIMEOUT = 6.0
+SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024
+SNAPSHOT_MAX_DIM = 4096
+SNAPSHOT_MAX_PIXELS = 4096 * 2160
 CONNECT_TIMEOUT = 3.0
 SUMMARY_MAX = 120
 PIN_HINT = "Pin your console's certificate: open the Sauron panel and set it up again"
+_JPEG_SOF = frozenset({0xC0, 0xC1, 0xC2})
+_JPEG_STANDALONE = frozenset({0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7})
+_JPEG_MAX_MARKERS = 256
 
 
 class AuthError(Exception):
@@ -31,6 +37,64 @@ class HttpError(Exception):
 
 class BadResponse(Exception):
     """The console answered with something that isn't the expected JSON."""
+
+
+def validate_jpeg(
+    data: bytes,
+    max_bytes: int = SNAPSHOT_MAX_BYTES,
+    max_dim: int = SNAPSHOT_MAX_DIM,
+    max_pixels: int = SNAPSHOT_MAX_PIXELS,
+) -> tuple[int, int]:
+    """Verifies `data` is a bounded baseline/extended/progressive JPEG before image decoding."""
+    if not data:
+        raise BadResponse("empty snapshot")
+    if len(data) > max_bytes:
+        raise BadResponse(f"snapshot exceeds {max_bytes} bytes")
+    if len(data) < 4 or data[0] != 0xFF or data[1] != 0xD8:
+        raise BadResponse("snapshot is not a JPEG image")
+    pos = 2
+    size = len(data)
+    dims: tuple[int, int] | None = None
+    for _ in range(_JPEG_MAX_MARKERS):
+        if pos >= size or data[pos] != 0xFF:
+            raise BadResponse("invalid JPEG marker stream")
+        while pos < size and data[pos] == 0xFF:
+            pos += 1
+        if pos >= size:
+            raise BadResponse("truncated JPEG header")
+        marker = data[pos]
+        pos += 1
+        if marker in _JPEG_STANDALONE:
+            continue
+        if marker in (0x00, 0xD8, 0xD9, 0xDC, 0xDE):
+            raise BadResponse("unexpected JPEG marker before image data")
+        if pos + 2 > size:
+            raise BadResponse("truncated JPEG segment")
+        seg_len = int.from_bytes(data[pos: pos + 2], "big")
+        if seg_len < 2 or pos + seg_len > size:
+            raise BadResponse("invalid JPEG segment length")
+        if marker == 0xDA:
+            if dims is None or seg_len < 6:
+                raise BadResponse("JPEG missing frame header")
+            return dims
+        if marker in _JPEG_SOF:
+            if dims is not None:
+                raise BadResponse("multiple JPEG frame headers")
+            if seg_len < 8:
+                raise BadResponse("invalid JPEG frame header")
+            precision = data[pos + 2]
+            height = int.from_bytes(data[pos + 3: pos + 5], "big")
+            width = int.from_bytes(data[pos + 5: pos + 7], "big")
+            components = data[pos + 7]
+            if precision not in (8, 12) or components not in (1, 3, 4) or seg_len != 8 + 3 * components:
+                raise BadResponse("unsupported JPEG frame format")
+            if width <= 0 or height <= 0 or width > max_dim or height > max_dim or width * height > max_pixels:
+                raise BadResponse(f"snapshot dimensions {width}x{height} exceed limit")
+            dims = (width, height)
+        elif 0xC0 <= marker <= 0xCF and marker != 0xC4:
+            raise BadResponse("unsupported JPEG compression format")
+        pos += seg_len
+    raise BadResponse("too many JPEG header markers")
 
 
 @dataclass
@@ -70,11 +134,12 @@ class Camera:
 
     def kinds(self) -> list[str]:
         """Detection kinds this camera can produce."""
-        kinds = [k for k in self.feature_flags.get("smartDetectTypes") or [] if isinstance(k, str)]
-        if self.feature_flags.get("smartDetectAudioTypes"):
+        kinds = event_log.normalize_kinds(self.feature_flags.get("smartDetectTypes"))
+        if self.feature_flags.get("smartDetectAudioTypes") and "audio" not in kinds:
             kinds.append("audio")
-        kinds.append("motion")
-        if "doorbell" in (self.model or "").lower():
+        if "motion" not in kinds:
+            kinds.append("motion")
+        if "doorbell" in (self.model or "").lower() and "ring" not in kinds:
             kinds.append("ring")
         return kinds
 
@@ -152,19 +217,31 @@ class Protect:
     async def alive(self) -> None:
         await self._request("GET", "/v1/meta/info", timeout=LIVENESS_TIMEOUT)
 
-    async def _request(self, method: str, path: str, body: dict | None = None,
-                       timeout: float = REQUEST_TIMEOUT) -> bytes:
+    async def _request_response(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        timeout: float = REQUEST_TIMEOUT,
+        max_body: int = net.MAX_BODY,
+    ) -> net.Response:
         headers = self._key_header()
         data = None
         if body is not None:
             data = json.dumps(body).encode()
             headers = headers + [("Content-Type", "application/json")]
-        response = await self.http.request(method, self.api_path + path, headers, data, timeout)
+        response = await self.http.request(
+            method, self.api_path + path, headers, data, timeout, max_body=max_body
+        )
         if response.status == 401:
             raise AuthError()
         if not 200 <= response.status < 300:
             raise HttpError(path.split("?")[0], response.status, _api_error(response.body))
-        return response.body
+        return response
+
+    async def _request(self, method: str, path: str, body: dict | None = None,
+                       timeout: float = REQUEST_TIMEOUT) -> bytes:
+        return (await self._request_response(method, path, body, timeout)).body
 
     async def _json(self, path: str, body: dict | None = None, method: str = "GET"):
         data = await self._request(method, path, body)
@@ -188,8 +265,17 @@ class Protect:
 
     async def snapshot(self, camera: str, high_quality: bool = False) -> bytes:
         flag = "true" if high_quality else "false"
-        return await self._request("GET", f"/v1/cameras/{quote(camera, safe='')}/snapshot?highQuality={flag}",
-                                   timeout=SNAPSHOT_TIMEOUT)
+        response = await self._request_response(
+            "GET",
+            f"/v1/cameras/{quote(camera, safe='')}/snapshot?highQuality={flag}",
+            timeout=SNAPSHOT_TIMEOUT,
+            max_body=SNAPSHOT_MAX_BYTES,
+        )
+        media = (response.header("content-type") or "").split(";", 1)[0].strip().lower()
+        if media not in ("image/jpeg", "image/jpg"):
+            raise BadResponse(f"unexpected snapshot content type {media or 'missing'!r}")
+        validate_jpeg(response.body)
+        return response.body
 
     async def stream_url(self, camera: str, quality: str) -> str:
         """The validated RTSPS URL for `quality`, creating the stream when it doesn't exist yet."""
