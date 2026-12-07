@@ -105,7 +105,7 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         all_busy = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow_request(method, target, headers, body):
+        async def slow_request(method, target, headers, body, max_body=net.MAX_BODY):
             nonlocal started
             started += 1
             if started == net.POOL_SIZE:
@@ -133,7 +133,7 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         all_busy = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow_request(method, target, headers, body):
+        async def slow_request(method, target, headers, body, max_body=net.MAX_BODY):
             nonlocal started
             started += 1
             if started == net.POOL_SIZE:
@@ -152,6 +152,16 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*holders, waiter)
         self.assertEqual(client._active, 0)
         await client.close()
+
+    async def test_request_enforces_per_call_max_body(self):
+        client = net.HttpClient(self.endpoint, support.pin())
+        try:
+            with self.assertRaises(ValueError):
+                await client.request("GET", API + "/v1/meta/info", [("X-API-KEY", "mock")], max_body=0)
+            with self.assertRaisesRegex(net.TransportError, "response too large"):
+                await client.request("GET", API + "/v1/meta/info", [("X-API-KEY", "mock")], max_body=8)
+        finally:
+            await client.close()
 
 
 class PinMismatchTest(unittest.IsolatedAsyncioTestCase):

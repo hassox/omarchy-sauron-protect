@@ -18,6 +18,11 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(notify.summary(["person", "licensePlate", "audio", "smokeAlarm"], "Driveway"),
                          "Person, License plate, Sound, SmokeAlarm · Driveway")
 
+    def test_local_hms_rejects_invalid_timestamps(self):
+        for bad in (True, False, -10**18, 10**20):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                notify.local_hms(bad)
+
 
 class CommandTest(unittest.TestCase):
     def setUp(self):

@@ -47,6 +47,11 @@ class TimeTest(LocalZone, unittest.TestCase):
         # Before the epoch the millis still count forward within the second.
         self.assertEqual(self.at(-1, "UTC0"), "1969-12-31T23:59:59.999+00:00")
 
+    def test_rfc3339_rejects_bool_and_out_of_range_timestamps(self):
+        for bad in (True, False, event_log.MIN_RFC3339_MS - 1, event_log.MAX_TIMESTAMP_MS + 1, 10**20):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                event_log.rfc3339(bad)
+
 
 class LineTest(LocalZone, unittest.TestCase):
     def setUp(self):
@@ -69,6 +74,18 @@ class LineTest(LocalZone, unittest.TestCase):
         self.assertEqual(event_log.event_kinds("smartAudioDetect", ["alrmSmoke"]), ["audio"])
         self.assertEqual(event_log.event_kinds("smartDetectZone", detected), detected)
         self.assertEqual(event_log.event_kinds("smartDetectLine", None), [])
+
+    def test_kinds_are_deduplicated_filtered_and_bounded(self):
+        raw = (
+            ["", "bad\nkind", "x" * (event_log.MAX_KIND_LEN + 1), "person", "person", 123]
+            + [f"k{i}" for i in range(event_log.MAX_EVENT_KINDS + 10)]
+        )
+        got = event_log.event_kinds("smartDetectZone", raw)
+        self.assertEqual(len(got), event_log.MAX_EVENT_KINDS)
+        self.assertEqual(got[0], "person")
+        self.assertEqual(len(set(got)), len(got))
+        padded = [1] * event_log.MAX_KIND_SCAN + ["person"]
+        self.assertEqual(event_log.event_kinds("smartDetectZone", padded), [])
 
     def test_start_line_has_null_end_and_omits_match_and_forced(self):
         line = event_log.camera_line("start", "66f9a1b2c3d4e5f601234567", "Porch", "cam1",

@@ -12,6 +12,32 @@ from pathlib import Path
 # The camera event types the daemon tracks.
 EVENT_TYPES = ("ring", "motion", "smartDetectZone", "smartDetectLine", "smartDetectLoiterZone",
                "smartAudioDetect")
+MAX_EVENT_KINDS = 16
+MAX_KIND_LEN = 48
+MAX_KIND_SCAN = 256
+MIN_RFC3339_MS = -2_208_988_800_000
+MIN_EVENT_MS = 0
+MAX_TIMESTAMP_MS = 253_402_214_400_000
+
+
+def valid_timestamp_ms(value, minimum: int = MIN_RFC3339_MS) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and minimum <= value <= MAX_TIMESTAMP_MS
+
+
+def normalize_kinds(smart_detect_types) -> list[str]:
+    if not isinstance(smart_detect_types, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for kind in smart_detect_types[:MAX_KIND_SCAN]:
+        if not isinstance(kind, str) or not kind or len(kind) > MAX_KIND_LEN or not kind.isprintable():
+            continue
+        if kind not in seen:
+            seen.add(kind)
+            out.append(kind)
+            if len(out) >= MAX_EVENT_KINDS:
+                break
+    return out
 
 
 def event_kinds(event_type: str, smart_detect_types) -> list[str]:
@@ -22,11 +48,13 @@ def event_kinds(event_type: str, smart_detect_types) -> list[str]:
         return ["motion"]
     if event_type == "smartAudioDetect":
         return ["audio"]
-    return [k for k in smart_detect_types or [] if isinstance(k, str)]
+    return normalize_kinds(smart_detect_types)
 
 
 def rfc3339(ms: int) -> str:
     """Local time with milliseconds and the UTC offset: `2026-09-29T14:02:11.482-05:00`."""
+    if not valid_timestamp_ms(ms):
+        raise ValueError(f"timestamp out of range: {ms!r}")
     tm = time.localtime(ms // 1000)
     offset = tm.tm_gmtoff // 60
     sign = "-" if offset < 0 else "+"

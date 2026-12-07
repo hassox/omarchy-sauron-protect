@@ -129,6 +129,17 @@ class EventsTest(unittest.TestCase):
                 self.assertEqual(h.send("add", full(bad)), [])
         self.assertEqual(h.events.open, {})
 
+    def test_invalid_timestamps_and_bools_are_rejected(self):
+        h = Harness()
+        for bad in (True, False, -1, 10**20, "1000"):
+            with self.subTest(start=bad):
+                self.assertEqual(h.send("add", full("e1", start=bad)), [])
+        self.assertEqual(h.send("add", full("e1", start=1000))[0].phase, "start")
+        for bad in (True, False, -1, 10**20, "2000"):
+            with self.subTest(end=bad):
+                self.assertEqual(h.send("update", {"id": "e1", "end": bad}), [])
+        self.assertIn("e1", h.events.open)
+
 
 class EventQueueTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -224,10 +235,10 @@ class EventQueueTest(unittest.IsolatedAsyncioTestCase):
 
         self.daemon.notifier.notify = record_notify
         self.daemon._enqueue_notify(
-            daemon_mod._NotifyJob(1, "e1", "cam-a", "Driveway", ["person"], 1000, "/tmp/e1.jpg")
+            daemon_mod._NotifyJob(1, 0, "e1", "cam-a", "Driveway", ["person"], 1000, "/tmp/e1.jpg")
         )
         self.daemon._enqueue_notify(
-            daemon_mod._NotifyJob(1, "e1", "cam-a", "Driveway", ["person", "vehicle"], 1000, None)
+            daemon_mod._NotifyJob(1, 0, "e1", "cam-a", "Driveway", ["person", "vehicle"], 1000, None)
         )
         self.assertEqual(len(self.daemon._notify_queue), 1)
         await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
@@ -310,6 +321,69 @@ class EventQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.daemon.cameras), ["cam-a"])
         self.assertNotIn("stale-cam", self.daemon.snapshot_errors)
         self.assertTrue(any("unsafe id" in m["message"] for m in self.out.of("log")))
+
+    async def test_silencing_desktop_clears_queued_and_inflight_snapshot_alerts(self):
+        import json
+
+        snap_started = asyncio.Event()
+        release = asyncio.Event()
+        notified: list[tuple[str, str | None]] = []
+
+        async def slow_snapshot(client, camera, event_id):
+            snap_started.set()
+            await release.wait()
+            if event_id is None:
+                return None
+            path = self.daemon.events_dir / f"{event_id}.jpg"
+            path.write_bytes(b"jpg")
+            return path
+
+        async def record_notify(event_id, camera_id, camera_name, kinds, start_ms, image=None):
+            notified.append((event_id, image))
+
+        self.daemon.store_snapshot = slow_snapshot
+        self.daemon.notifier.notify = record_notify
+        self.daemon.event_actions("e1", OpenEvent("cam-a", "smartDetectZone", ["person"], 1000, 1.0))
+        await asyncio.wait_for(snap_started.wait(), 2)
+        notified.clear()
+        self.daemon._enqueue_notify(daemon_mod._NotifyJob(1, self.daemon._notify_epoch, "e2", "cam-a", "Driveway", ["person"], 1001, None))
+        await self.daemon.command(json.dumps({"cmd": "filter", "desktop": False}).encode())
+        self.assertEqual(len(self.daemon._notify_queue), 0)
+        await self.daemon.command(json.dumps({"cmd": "filter", "desktop": True}).encode())
+        release.set()
+        while self.daemon.background:
+            await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
+        self.assertEqual(notified, [])
+        self.assertFalse((self.daemon.events_dir / "e1.jpg").exists())
+
+    async def test_silencing_camera_drops_queued_alert_for_that_camera(self):
+        import json
+
+        notified: list[str] = []
+
+        async def record_notify(event_id, camera_id, camera_name, kinds, start_ms, image=None):
+            notified.append(event_id)
+
+        self.daemon.notifier.notify = record_notify
+        self.daemon._enqueue_notify(daemon_mod._NotifyJob(1, 0, "e1", "cam-a", "Driveway", ["person"], 1000, None))
+        self.daemon._enqueue_notify(daemon_mod._NotifyJob(1, 0, "e2", "cam-b", "Porch", ["person"], 1001, None))
+        await self.daemon.command(json.dumps({"cmd": "filter", "cameras": ["cam-b"]}).encode())
+        while self.daemon.background:
+            await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
+        self.assertEqual(notified, ["e2"])
+
+    async def test_store_snapshot_rejects_invalid_jpeg_before_writing(self):
+        self.client.snapshot = mock.AsyncMock(return_value=b"<svg>not jpeg</svg>")
+        with self.assertRaises(protect.BadResponse):
+            await self.daemon.store_snapshot(self.client, "cam-a", "e1")
+        self.assertFalse((self.daemon.snap_dir / "cam-a.jpg").exists())
+        self.assertFalse((self.daemon.events_dir / "e1.jpg").exists())
+
+    async def test_publish_logs_warning_instead_of_raising_on_bad_log_timestamp(self):
+        self.daemon.event_log = self.env.dir / "events.jsonl"
+        bad_event = OpenEvent("cam-a", "smartDetectZone", ["person"], 10**20, 1.0)
+        self.daemon.publish([daemon_mod.Change("end", "e1", bad_event, end=10**20, forced=True)])
+        self.assertTrue(any("event log:" in m["message"] for m in self.out.of("log")))
 
 
 if __name__ == "__main__":

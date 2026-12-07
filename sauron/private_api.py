@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from . import config, keyring, net
-from .protect import Protect
+from .protect import SNAPSHOT_MAX_BYTES, BadResponse, Protect, validate_jpeg
 
 LOGIN_PATH = "/api/auth/login"
 LIVESTREAM_PATH = "/proxy/protect/api/ws/livestream"
@@ -248,7 +248,7 @@ class PrivateApi:
         except net.TransportError:
             return None
 
-    async def get(self, target: str) -> net.Response:
+    async def get(self, target: str, max_body: int = net.MAX_BODY) -> net.Response:
         """GETs `target` with the session, logging in again once if it has expired. 403 (no
         access to Protect) is an error."""
         relogged = False
@@ -257,7 +257,7 @@ class PrivateApi:
             headers = [("Cookie", session.cookie)]
             if session.csrf:
                 headers.append(("X-CSRF-Token", session.csrf))
-            response = await self.protect.http.request("GET", target, headers)
+            response = await self.protect.http.request("GET", target, headers, max_body=max_body)
             if response.status == 401 and not relogged:
                 relogged = True
                 self.session = None
@@ -307,11 +307,18 @@ class PrivateApi:
 
     async def event_thumbnail(self, event_id: str) -> bytes | None:
         """The event's thumbnail JPEG; None when Protect has none for it."""
-        response = await self.get(f"{EVENTS_PATH}/{quote(event_id, safe='')}/thumbnail")
+        response = await self.get(
+            f"{EVENTS_PATH}/{quote(event_id, safe='')}/thumbnail",
+            max_body=SNAPSHOT_MAX_BYTES,
+        )
         if response.status == 404:
             return None
         if not 200 <= response.status < 300:
             raise RuntimeError(f"{EVENTS_PATH}/{event_id}/thumbnail: HTTP {response.status}")
+        media = (response.header("content-type") or "").split(";", 1)[0].strip().lower()
+        if media not in ("image/jpeg", "image/jpg"):
+            raise BadResponse(f"unexpected thumbnail content type {media or 'missing'!r}")
+        validate_jpeg(response.body)
         return response.body
 
 

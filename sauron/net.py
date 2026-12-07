@@ -257,20 +257,23 @@ class HttpClient:
         headers: list[tuple[str, str]] | None = None,
         body: bytes | None = None,
         timeout: float = 20.0,
+        max_body: int = MAX_BODY,
     ) -> Response:
+        if isinstance(max_body, bool) or not isinstance(max_body, int) or max_body <= 0:
+            raise ValueError("max_body must be a positive integer")
         if self._active >= POOL_SIZE + self.max_waiters:
             raise TransportError("too many queued HTTP requests")
         self._active += 1
         try:
             async with asyncio.timeout(timeout):
                 async with self._permits:
-                    return await self._request(method, target, headers or [], body)
+                    return await self._request(method, target, headers or [], body, max_body)
         except TimeoutError as err:
             raise TransportError(f"no answer within {timeout:g}s") from err
         finally:
             self._active -= 1
 
-    async def _request(self, method, target, headers, body) -> Response:
+    async def _request(self, method, target, headers, body, max_body: int = MAX_BODY) -> Response:
         conn, reused = self._take()
         if conn is None:
             reader, writer = await open_stream(self.endpoint, self.pin, self.connect_timeout)
@@ -278,12 +281,12 @@ class HttpClient:
             self.peer_leaf = ssl_object.getpeercert(binary_form=True) or b"" if ssl_object else None
             conn = _Conn(reader, writer)
         try:
-            response = await self._exchange(conn, method, target, headers, body)
+            response = await self._exchange(conn, method, target, headers, body, max_body)
         except TransportError as err:
             await close_stream(conn.writer)
             # A kept-alive connection the console already dropped: retry once on a fresh one.
             if reused and method == "GET" and not isinstance(err, Rejection):
-                return await self._request(method, target, headers, body)
+                return await self._request(method, target, headers, body, max_body)
             raise
         except BaseException:
             await close_stream(conn.writer)
@@ -314,7 +317,7 @@ class HttpClient:
         else:
             conn.writer.close()
 
-    async def _exchange(self, conn: _Conn, method, target, headers, body) -> Response:
+    async def _exchange(self, conn: _Conn, method, target, headers, body, max_body: int = MAX_BODY) -> Response:
         all_headers = [("Host", self.endpoint.authority), ("User-Agent", "sauron")]
         all_headers += headers
         if body is not None:
@@ -341,7 +344,7 @@ class HttpClient:
                     response = event
                 elif isinstance(event, h11.Data):
                     size += len(event.data)
-                    if size > MAX_BODY:
+                    if size > max_body:
                         raise TransportError("response too large")
                     chunks.append(bytes(event.data))
                 elif isinstance(event, h11.EndOfMessage):
