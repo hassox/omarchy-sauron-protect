@@ -18,6 +18,9 @@ SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024
 SNAPSHOT_MAX_DIM = 4096
 SNAPSHOT_MAX_PIXELS = 4096 * 2160
 SNAPSHOT_MAX_SCANS = 12
+MAX_CAMERAS = 128
+MAX_TEXT = 128
+MAX_ERROR_TEXT = 200
 CONNECT_TIMEOUT = 3.0
 SUMMARY_MAX = 120
 PIN_HINT = "Pin your console's certificate: open the Sauron panel and set it up again"
@@ -121,6 +124,20 @@ def validate_jpeg(
     raise BadResponse("too many JPEG markers")
 
 
+def clean_text(value, limit: int = MAX_TEXT) -> str | None:
+    if not isinstance(value, str):
+        return None
+    chars: list[str] = []
+    for ch in value[: max(limit * 8, 1024)]:
+        if ch.isprintable():
+            if not chars and ch.isspace():
+                continue
+            chars.append(ch)
+            if len(chars) >= limit:
+                break
+    return "".join(chars).rstrip() or None
+
+
 @dataclass
 class Camera:
     id: str
@@ -134,9 +151,9 @@ class Camera:
         flags = item.get("featureFlags")
         return cls(
             id=str(item.get("id", "")),
-            name=item.get("name") if isinstance(item.get("name"), str) else None,
-            state=item.get("state") if isinstance(item.get("state"), str) else None,
-            model=item.get("type") if isinstance(item.get("type"), str) else None,
+            name=clean_text(item.get("name")),
+            state=clean_text(item.get("state")),
+            model=clean_text(item.get("type")),
             feature_flags=flags if isinstance(flags, dict) else {},
         )
 
@@ -277,15 +294,22 @@ class Protect:
     async def version(self) -> str:
         """Protect's version; also proves the key."""
         info = await self._json("/v1/meta/info")
-        if not isinstance(info, dict) or not isinstance(info.get("applicationVersion"), str):
+        ver = clean_text(info.get("applicationVersion")) if isinstance(info, dict) else None
+        if not ver:
             raise BadResponse("/v1/meta/info: unexpected response")
-        return info["applicationVersion"]
+        return ver
 
     async def cameras(self) -> list[Camera]:
         items = await self._json("/v1/cameras")
         if not isinstance(items, list):
             raise BadResponse("/v1/cameras: unexpected response")
-        return [Camera.from_json(item) for item in items if isinstance(item, dict) and item.get("id")]
+        result: list[Camera] = []
+        for item in items:
+            if isinstance(item, dict) and item.get("id"):
+                result.append(Camera.from_json(item))
+                if len(result) >= MAX_CAMERAS:
+                    break
+        return result
 
     async def snapshot(self, camera: str, high_quality: bool = False) -> bytes:
         flag = "true" if high_quality else "false"
@@ -334,7 +358,8 @@ def _api_error(body: bytes) -> str:
         error = json.loads(body).get("error")
     except (ValueError, AttributeError):
         return ""
-    return f": {error}" if isinstance(error, str) else ""
+    cleaned = clean_text(error, MAX_ERROR_TEXT)
+    return f": {cleaned}" if cleaned else ""
 
 
 def fixup_stream_url(url: str, hostname: str) -> str:

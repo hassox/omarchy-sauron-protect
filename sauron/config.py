@@ -6,7 +6,9 @@ import asyncio
 import ipaddress
 import json
 import os
+import stat
 import struct
+import tempfile
 import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -17,6 +19,7 @@ from . import net
 API_PATH = "/proxy/protect/integration"
 DEFAULT_PLAYER = ["mpv", "--profile=low-latency", "--untimed", "--no-cache", "--force-window=immediate"]
 QUALITIES = ("high", "medium", "low")
+KEY_COMMAND_TIMEOUT = 10.0
 NOT_SET_UP = "Not set up yet: open the Sauron panel to connect your console"
 
 
@@ -99,7 +102,46 @@ def runtime_dir() -> Path:
         return path
     if path := _env_path("XDG_RUNTIME_DIR"):
         return path / "sauron"
-    return Path(f"/tmp/sauron-{os.getuid()}")
+    cache = _env_path("XDG_CACHE_HOME") or (_env_path("HOME") or Path.home()) / ".cache"
+    return cache / "sauron" / "run"
+
+
+def ensure_private_dir(path: Path) -> Path:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as err:
+        raise RuntimeError(f"refusing unsafe directory {path}: {err}") from None
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid():
+            raise RuntimeError(f"refusing unsafe directory {path}")
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return path
+
+
+def write_private(path: Path, data: bytes, fsync: bool = False, private_dir: bool = True) -> None:
+    if private_dir:
+        ensure_private_dir(path.parent)
+    else:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+            file.flush()
+            if fsync:
+                os.fsync(file.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def address(text: str) -> str:
@@ -213,9 +255,18 @@ async def _run_key_command(command: str) -> str:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await process.communicate()
     except OSError as err:
         raise Invalid(f"cannot run `api_key_command`: {err}") from None
+    try:
+        async with asyncio.timeout(KEY_COMMAND_TIMEOUT):
+            stdout, stderr = await process.communicate()
+    except TimeoutError:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        await process.wait()
+        raise Invalid(f"`api_key_command` timed out after {KEY_COMMAND_TIMEOUT:g}s") from None
     if process.returncode != 0:
         detail = stderr.decode(errors="replace").strip()
         raise Invalid(f"`api_key_command` failed (exit {process.returncode})"
@@ -268,14 +319,7 @@ event_log = {_string(settings.event_log.strip())}
 
 def save(path: Path, settings: Settings) -> None:
     """Atomically writes the config, readable only by the user (it holds the API key)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as file:
-        file.write(render(settings))
-        file.flush()
-        os.fsync(file.fileno())
-    os.replace(tmp, path)
+    write_private(path, render(settings).encode(), fsync=True, private_dir=False)
 
 
 def default_gateway() -> str | None:

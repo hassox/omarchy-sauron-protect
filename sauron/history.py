@@ -76,7 +76,7 @@ class Pager:
             # A whole page from one millisecond: step past it rather than ask for it again.
             self.printed_at_cursor = set()
             self.cursor += 1
-        return True
+        return self.cursor <= self.until
 
 
 def _valid(event) -> bool:

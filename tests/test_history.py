@@ -161,6 +161,43 @@ class PagerTest(unittest.TestCase):
         # A page entirely from 300 moves the cursor to 301 instead of asking for 300 forever.
         self.assertEqual(walk(events, 300, 1_000, 3), ["c", "d", "e", "f", "g"])
 
+    def test_paging_stops_once_cursor_passes_until(self):
+        pager = history.Pager(100, 200)
+        self.assertFalse(pager.advance([{"id": "a", "start": 250}, {"id": "b", "start": 250}], 2))
+        same_ms = history.Pager(200, 200)
+        self.assertFalse(same_ms.advance([{"id": "a", "start": 200}, {"id": "b", "start": 200}], 2))
+
+    def test_cli_snapshot_sanitizes_default_filename(self):
+        import asyncio
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from sauron import protect
+
+        client = mock.AsyncMock()
+        client.cameras.return_value = [
+            protect.Camera("c1", name="../Front/Door??" + ("x" * 100)),
+            protect.Camera("c2", name="..."),
+        ]
+        client.snapshot.return_value = b"jpeg"
+        with tempfile.TemporaryDirectory() as directory:
+            prev = os.getcwd()
+            os.chdir(directory)
+            try:
+                with mock.patch.object(cli, "_connected", mock.AsyncMock(return_value=(None, client, "127.0.0.1"))):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        asyncio.run(cli._snapshot("c1", None))
+                        asyncio.run(cli._snapshot("c2", None))
+                files = sorted(p.name for p in Path(directory).iterdir())
+                self.assertEqual(len(files), 2)
+                self.assertIn("snapshot.jpg", files)
+                other = next(f for f in files if f != "snapshot.jpg")
+                self.assertTrue(other.startswith("Front_Door__"))
+                self.assertLessEqual(len(other), 68)
+            finally:
+                os.chdir(prev)
+
 
 if __name__ == "__main__":
     unittest.main()

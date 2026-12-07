@@ -17,6 +17,7 @@ from .config import Config, Settings
 KEY_HINT = "Protect › Settings › Control Plane › Integrations › Create API key"
 INSTANT_HINT = ("Instant live video needs a local UniFi user: UniFi OS › Admins & Users › Add, "
                 "Restrict to local access only, Protect: View Only.")
+MAX_FALLBACKS = 16
 
 
 def _probe_config(host: str, pin: bytes | None, api_key: str = "") -> Config:
@@ -31,15 +32,24 @@ async def describe_certificate(der: bytes) -> tuple[str | None, bool]:
             "openssl", "x509", "-inform", "DER", "-noout", "-subject", "-issuer", "-nameopt", "RFC2253",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL)
-        stdout, _ = await asyncio.wait_for(process.communicate(der), 5)
-    except (OSError, TimeoutError):
+    except OSError:
+        return None, False
+    try:
+        async with asyncio.timeout(5):
+            stdout, _ = await process.communicate(der)
+    except TimeoutError:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        await process.wait()
         return None, False
     lines = dict(line.split("=", 1) for line in stdout.decode(errors="replace").splitlines() if "=" in line)
     subject, issuer = lines.get("subject", ""), lines.get("issuer", "")
     common_name = None
     for part in subject.split(","):
         if part.strip().startswith("CN="):
-            common_name = part.strip()[3:]
+            common_name = protect.clean_text(part.strip()[3:])
     return common_name, bool(subject) and subject == issuer
 
 
@@ -207,8 +217,19 @@ class Onboarding:
             return {"ok": False, "field": "host", "message": f"{host}: {protect.outcome(err)}"}
 
         try:
+            raw_fallbacks = command.get("fallbacks")
+            if raw_fallbacks is None:
+                raw_fallbacks = []
+            if not isinstance(raw_fallbacks, list):
+                return {"ok": False, "field": "fallbacks", "message": "fallback addresses must be a list"}
+            if len(raw_fallbacks) > MAX_FALLBACKS:
+                return {
+                    "ok": False,
+                    "field": "fallbacks",
+                    "message": f"at most {MAX_FALLBACKS} fallback addresses are supported",
+                }
             fallbacks: list[str] = []
-            for raw in command.get("fallbacks") or []:
+            for raw in raw_fallbacks:
                 address = config_mod.address(str(raw))
                 if address and address != host and address not in fallbacks:
                     fallbacks.append(address)

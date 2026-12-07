@@ -297,8 +297,10 @@ class _PinnedRtspsRelay:
 async def _focus_open_viewer(title: str) -> bool:
     for window in await hypr.clients():
         if window.get("title") == title:
-            await hypr.focus(f"address:{window.get('address')}")
-            return True
+            address = window.get("address")
+            if isinstance(address, str):
+                await hypr.focus(f"address:{address}")
+                return True
     return False
 
 
@@ -325,10 +327,16 @@ async def instant(config: Config, client: protect.Protect, camera: protect.Camer
     fed = False
     ended: BaseException | None = None
     player_gone = asyncio.create_task(player.wait())
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + LIVESTREAM_SILENCE
     try:
         while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                ended = RuntimeError(f"livestream silent for {LIVESTREAM_SILENCE:g}s")
+                break
             receive = asyncio.create_task(socket.recv())
-            done, _ = await asyncio.wait({receive, player_gone}, timeout=LIVESTREAM_SILENCE,
+            done, _ = await asyncio.wait({receive, player_gone}, timeout=remaining,
                                          return_when=asyncio.FIRST_COMPLETED)
             if player_gone in done:
                 receive.cancel()
@@ -353,6 +361,7 @@ async def instant(config: Config, client: protect.Protect, camera: protect.Camer
                 break
             if not out:
                 continue
+            deadline = loop.time() + LIVESTREAM_SILENCE
             try:
                 player.stdin.write(out)
                 await player.stdin.drain()
@@ -436,7 +445,7 @@ async def run(config: Config, client: protect.Protect, query: str) -> None:
     try:
         if await _focus_open_viewer(title):
             return
-    except (RuntimeError, OSError) as err:
+    except (RuntimeError, ValueError, OSError) as err:
         print(f"sauron: {err}", file=sys.stderr)
     if config.username:
         try:

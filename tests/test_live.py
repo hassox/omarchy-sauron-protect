@@ -357,6 +357,103 @@ class InstantLiveLimitTest(unittest.IsolatedAsyncioTestCase):
             await self._run_instant(chunks, max_message=1024, max_segment=32)
         self.last_player.kill.assert_called_once()
 
+    async def test_instant_times_out_when_only_non_media_frames_arrive(self):
+        from websockets.frames import Frame, Opcode
+        from websockets.http11 import Request as WsRequest
+        from websockets.server import ServerProtocol
+
+        stop = asyncio.Event()
+        spawned = asyncio.Event()
+
+        async def serve(reader, writer):
+            protocol = ServerProtocol()
+            try:
+                head = await reader.read(4096)
+                protocol.receive_data(head)
+                request = next(e for e in protocol.events_received() if isinstance(e, WsRequest))
+                protocol.send_response(protocol.accept(request))
+                for chunk in protocol.data_to_send():
+                    if chunk:
+                        writer.write(chunk)
+                await writer.drain()
+                await spawned.wait()
+                while not stop.is_set():
+                    writer.write(Frame(Opcode.TEXT, b"keepalive", fin=True).serialize(mask=False))
+                    writer.write(Frame(Opcode.BINARY, frame(BEGIN, b""), fin=True).serialize(mask=False))
+                    await writer.drain()
+                    await asyncio.sleep(0.03)
+            except (ConnectionError, OSError, StopIteration):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=support.server_tls())
+        port = server.sockets[0].getsockname()[1]
+        url = f"wss://127.0.0.1:{port}/ws/livestream"
+        exited = asyncio.Event()
+        player = mock.MagicMock(pid=4321)
+        player.stdin = mock.MagicMock()
+        player.stdin.drain = mock.AsyncMock()
+        player.kill.side_effect = exited.set
+        player.wait = mock.AsyncMock(side_effect=exited.wait)
+
+        async def fake_spawn(*_args, **_kwargs):
+            spawned.set()
+            return player
+
+        cfg = Config(host="127.0.0.1", fallback_hosts=(), pin=support.pin(), api_key="mock", username="sauron")
+        client = mock.MagicMock(console_id="127.0.0.1", scheme="https")
+        camera = protect.Camera("cam-1", name="Driveway")
+        try:
+            with (
+                mock.patch.object(live, "LIVESTREAM_SILENCE", 0.15),
+                mock.patch.object(live.keyring, "lookup", mock.AsyncMock(return_value="pw")),
+                mock.patch.object(live.private_api.PrivateApi, "livestream_url", mock.AsyncMock(return_value=url)),
+                mock.patch.object(live, "spawn_player", fake_spawn),
+                mock.patch.object(live, "_focus_when_mapped", mock.AsyncMock()),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "livestream silent"):
+                    await asyncio.wait_for(live.instant(cfg, client, camera, "Sauron · Driveway"), 3)
+            player.kill.assert_called_once()
+        finally:
+            stop.set()
+            spawned.set()
+            server.close()
+            await server.wait_closed()
+
+
+class HyprTest(unittest.IsolatedAsyncioTestCase):
+    async def test_focus_rejects_invalid_selectors_without_calling_hyprctl(self):
+        from sauron import hypr
+
+        called = mock.AsyncMock(return_value=(0, "ok"))
+        with mock.patch.object(hypr, "_hyprctl", called):
+            for bad in ('pid:1"}); os.execute("id")', "address:evil", "address:0x123g", "", "pid:"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    await hypr.focus(bad)
+            called.assert_not_awaited()
+
+            await hypr.focus("pid:123")
+            await hypr.focus("address:0x1a2B")
+            self.assertEqual(called.await_count, 2)
+
+    async def test_hyprctl_timeout_kills_hung_process(self):
+        from sauron import hypr
+
+        hang = asyncio.Event()
+        proc = mock.MagicMock()
+        proc.communicate = mock.AsyncMock(side_effect=hang.wait)
+        proc.kill = mock.MagicMock()
+        proc.wait = mock.AsyncMock(return_value=-9)
+        with (
+            mock.patch.object(hypr, "HYPRCTL_TIMEOUT", 0.05),
+            mock.patch("asyncio.create_subprocess_exec", mock.AsyncMock(return_value=proc)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                await hypr._hyprctl("-j", "clients")
+        proc.kill.assert_called_once()
+        proc.wait.assert_awaited_once()
+
 
 if __name__ == "__main__":
     unittest.main()

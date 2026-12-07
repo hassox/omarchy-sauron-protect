@@ -200,6 +200,52 @@ class JpegValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(protect.BadResponse, "content type"):
             asyncio.run(client.snapshot("cam-a"))
 
+    def test_clean_text_strips_control_chars_and_bounds_length(self):
+        self.assertEqual(protect.clean_text("  Front\x1b\n\tDoor  "), "FrontDoor")
+        self.assertEqual(protect.clean_text("a" * 500), "a" * protect.MAX_TEXT)
+        self.assertIsNone(protect.clean_text("\x00\x1b\n   "))
+        self.assertIsNone(protect.clean_text(123))
+        self.assertIsNone(protect.clean_text("\x00" * 50000 + "tail"))
+
+    def test_cameras_cap_and_text_sanitization(self):
+        import asyncio
+        import json
+        from unittest import mock
+        from sauron import net
+        from sauron.config import Config
+
+        cfg = Config(host="127.0.0.1", fallback_hosts=(), pin=bytes(32), api_key="mock")
+        client = protect.Protect(cfg, "127.0.0.1")
+        payload = [
+            {"id": f"cam-{i}", "name": f"  Cam\x1b{i}\n", "state": "CONNECTED\r\n", "type": "UVC\x07"}
+            for i in range(protect.MAX_CAMERAS + 25)
+        ]
+        client.http.request = mock.AsyncMock(
+            return_value=net.Response(200, [], json.dumps(payload).encode())
+        )
+        cameras = asyncio.run(client.cameras())
+        self.assertEqual(len(cameras), protect.MAX_CAMERAS)
+        self.assertEqual(cameras[0].name, "Cam0")
+        self.assertEqual(cameras[0].state, "CONNECTED")
+        self.assertEqual(cameras[0].model, "UVC")
+
+        client.http.request = mock.AsyncMock(
+            return_value=net.Response(200, [], json.dumps({"applicationVersion": "6.1.0\n\x1b"}).encode())
+        )
+        self.assertEqual(asyncio.run(client.version()), "6.1.0")
+        client.http.request = mock.AsyncMock(
+            return_value=net.Response(200, [], json.dumps({"applicationVersion": "\x1b\n"}).encode())
+        )
+        with self.assertRaises(protect.BadResponse):
+            asyncio.run(client.version())
+
+        err_body = json.dumps({"error": "bad\x1b\n" + ("x" * 400)}).encode()
+        err_text = protect._api_error(err_body)
+        self.assertTrue(err_text.startswith(": bad"))
+        self.assertNotIn("\x1b", err_text)
+        self.assertNotIn("\n", err_text)
+        self.assertLessEqual(len(err_text), protect.MAX_ERROR_TEXT + 2)
+
 
 if __name__ == "__main__":
     unittest.main()

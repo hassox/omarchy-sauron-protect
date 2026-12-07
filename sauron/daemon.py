@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import signal
+import stat
 import sys
 import time
 from collections import OrderedDict
@@ -34,6 +35,7 @@ OPEN_EVENTS_MAX = 256
 ENDED_REMEMBERED = 256
 EVENT_QUEUE_MAX = 16
 EVENT_WORKERS = 3
+MAX_LIVE_VIEWERS = 8
 DEFAULT_NOTIFY = ["person", "vehicle", "package", "ring"]
 
 
@@ -280,6 +282,8 @@ class Daemon:
         self._dropped_snapshots = False
         self._refetch_task: asyncio.Task | None = None
         self._refetch_pending: tuple[int, protect.Protect] | None = None
+        self._setup_task: asyncio.Task | None = None
+        self._live_tasks: set[asyncio.Task] = set()
         self.loop: asyncio.AbstractEventLoop | None = None
 
     # ---- output -------------------------------------------------------------------------
@@ -319,10 +323,9 @@ class Daemon:
         network changes and resume from suspend (off in tests)."""
         self.loop = asyncio.get_running_loop()
         runtime = self.snap_dir.parent
-        runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(runtime, 0o700)
-        self.snap_dir.mkdir(exist_ok=True)
-        self.events_dir.mkdir(exist_ok=True)
+        config_mod.ensure_private_dir(runtime)
+        config_mod.ensure_private_dir(self.snap_dir)
+        config_mod.ensure_private_dir(self.events_dir)
         self.emit({"t": "hello", "version": VERSION, "protocol": PROTOCOL})
         await self.reload("startup")
         self.spawn(self._poll_config())
@@ -446,13 +449,21 @@ class Daemon:
         elif name == "reload":
             await self.reload("config")
         elif name.startswith("setup."):
-            self.spawn(self._setup(name.removeprefix("setup."), command))
+            op = name.removeprefix("setup.")
+            if self._setup_task is not None and not self._setup_task.done():
+                self.emit({"t": "setup", "op": op, "ok": False, "message": "another setup step is already running"})
+            else:
+                self._setup_task = self.spawn(self._setup(op, command))
         else:
             self.log("warn", f"ignoring unknown command {name!r}")
 
     async def _setup(self, op: str, command: dict) -> None:
-        reply = await self.setup.handle(op, command)
-        self.emit({"t": "setup", "op": op, **reply})
+        try:
+            reply = await self.setup.handle(op, command)
+            self.emit({"t": "setup", "op": op, **reply})
+        finally:
+            if self._setup_task is asyncio.current_task():
+                self._setup_task = None
 
     async def _setup_saved(self) -> None:
         await self.reload("config")
@@ -477,7 +488,7 @@ class Daemon:
 
     def set_cameras(self, cameras: list[protect.Camera]) -> None:
         previous, self.cameras = self.cameras, {}
-        for info in cameras:
+        for info in cameras[:protect.MAX_CAMERAS]:
             snap = _cache_path(self.snap_dir, info.id)
             if snap is None:
                 self.log("warn", f"ignoring camera with unsafe id {info.id!r}")
@@ -495,10 +506,10 @@ class Daemon:
             cam = self.cameras.get(camera_id) if isinstance(camera_id, str) else None
             if cam is None:
                 continue
-            if isinstance(item.get("name"), str):
-                cam.info.name = item["name"]
-            if isinstance(item.get("state"), str):
-                cam.info.state = item["state"]
+            if (name := protect.clean_text(item.get("name"))) is not None:
+                cam.info.name = name
+            if (state := protect.clean_text(item.get("state"))) is not None:
+                cam.info.state = state
         self.emit_cameras()
 
     def emit_cameras(self) -> None:
@@ -540,7 +551,7 @@ class Daemon:
         self.spawn(job())
 
     def snapshot_failed(self, camera: str, err: BaseException) -> None:
-        message = str(err) or type(err).__name__
+        message = protect.clean_text(str(err), protect.MAX_ERROR_TEXT) or type(err).__name__
         if self.snapshot_errors.get(camera) != message:
             self.snapshot_errors[camera] = message
             self.log("warn", f"snapshot {self.camera_name(camera)}: {message}")
@@ -730,8 +741,11 @@ class Daemon:
         if self.connection is None:
             self.emit({"t": "live", "camera": camera, "ok": False, "message": config_mod.NOT_SET_UP})
             return
-        if camera not in self.cameras:
+        if camera not in self.cameras or not _safe_id(camera):
             self.emit({"t": "live", "camera": camera, "ok": False, "message": "unknown camera"})
+            return
+        if len(self._live_tasks) >= MAX_LIVE_VIEWERS:
+            self.emit({"t": "live", "camera": camera, "ok": False, "message": "too many live viewers open"})
             return
         try:
             viewer = await asyncio.create_subprocess_exec(
@@ -750,7 +764,9 @@ class Daemon:
                 detail = stderr.decode(errors="replace").strip().splitlines()
                 self.log("warn", f"live view of {name}: {detail[-1] if detail else viewer.returncode}")
 
-        self.spawn(wait())
+        task = self.spawn(wait())
+        self._live_tasks.add(task)
+        task.add_done_callback(self._live_tasks.discard)
 
     # ---- the session --------------------------------------------------------------------
 
@@ -994,17 +1010,17 @@ def _mtime(path: Path) -> float | None:
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    config_mod.write_private(path, data)
 
 
 def _prune_event_images(directory: Path) -> None:
     """Keeps only the newest event images."""
     images = []
     for entry in os.scandir(directory):
-        if entry.name.endswith(".jpg"):
-            images.append((entry.stat().st_mtime, entry.path))
+        if entry.name.endswith(".jpg") and not entry.is_symlink():
+            st = entry.stat(follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode):
+                images.append((st.st_mtime, entry.path))
     images.sort(reverse=True)
     for _, path in images[EVENT_IMAGES_KEPT:]:
         try:

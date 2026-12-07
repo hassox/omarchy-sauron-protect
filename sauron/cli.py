@@ -73,7 +73,7 @@ async def _list(client: protect.Protect) -> None:
 async def _snapshot(query: str, out: str | None) -> None:
     _, client, _ = await _connected()
     camera = protect.resolve(protect.sorted_cameras(await client.cameras()), query)
-    safe_name = re.sub(r"[^\w-]", "_", camera.display_name)
+    safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", camera.display_name)[:64].strip("_-") or "snapshot"
     path = Path(out) if out else Path(f"./{safe_name}.jpg")
     jpeg = await client.snapshot(camera.id, camera.full_hd_snapshot)
     path.write_bytes(jpeg)

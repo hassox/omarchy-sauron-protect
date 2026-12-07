@@ -1,4 +1,5 @@
 import os
+import stat
 import tempfile
 import unittest
 from dataclasses import replace
@@ -80,6 +81,11 @@ class ValidateTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("failed", message)
         self.assertIn("locked", message)
         self.assertIn("printed nothing", await self.invalid(command("true")))
+
+    async def test_key_command_timeout_kills_process(self):
+        with mock.patch.object(config, "KEY_COMMAND_TIMEOUT", 0.05):
+            message = await self.invalid(settings(api_key="", api_key_command="sleep 10"))
+        self.assertIn("timed out", message)
 
     async def test_event_log_is_absolute_or_under_home(self):
         self.assertIn("absolute path", await self.invalid(settings(event_log="logs/events.jsonl")))
@@ -167,6 +173,46 @@ class AddressTest(unittest.TestCase):
         self.assertEqual(config.console_id("192.0.2.10"), "192.0.2.10")
         self.assertEqual(config.console_id("https://unifi.example:7443/proxy/protect/integration"),
                          "unifi.example:7443")
+
+
+class PrivateStorageTest(unittest.TestCase):
+    def test_runtime_dir_falls_back_to_user_cache_not_tmp(self):
+        with mock.patch.dict(os.environ, {"HOME": "/home/viewer", "XDG_CACHE_HOME": "/home/viewer/.cache"}, clear=True):
+            self.assertEqual(config.runtime_dir(), Path("/home/viewer/.cache/sauron/run"))
+        with mock.patch.dict(os.environ, {"HOME": "/home/viewer"}, clear=True):
+            resolved = config.runtime_dir()
+            self.assertEqual(resolved, Path("/home/viewer/.cache/sauron/run"))
+            self.assertFalse(str(resolved).startswith("/tmp"))
+
+    def test_ensure_private_dir_tightens_mode_and_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "run"
+            target.mkdir(mode=0o755)
+            os.chmod(target, 0o755)
+            config.ensure_private_dir(target)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
+
+            link = root / "link"
+            link.symlink_to(target)
+            with self.assertRaisesRegex(RuntimeError, "unsafe directory"):
+                config.ensure_private_dir(link)
+
+    def test_write_private_is_atomic_mode_0600_and_cleans_up_on_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "run"
+            dest = root / "secret"
+            config.write_private(dest, b"token")
+            self.assertEqual(dest.read_bytes(), b"token")
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+            self.assertEqual([p.name for p in root.iterdir()], ["secret"])
+
+            with mock.patch("os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    config.write_private(dest, b"next")
+            self.assertEqual([p.name for p in root.iterdir()], ["secret"])
+            self.assertEqual(dest.read_bytes(), b"token")
 
 
 if __name__ == "__main__":
