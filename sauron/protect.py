@@ -27,7 +27,8 @@ PIN_HINT = "Pin your console's certificate: open the Sauron panel and set it up 
 _JPEG_SOF = frozenset({0xC0, 0xC1, 0xC2})
 _JPEG_STANDALONE = frozenset({0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7})
 _JPEG_MAX_MARKERS = 256
-_JPEG_SCAN_MARKER = re.compile(rb"\xff++(?![\x00\xd0-\xd7])")
+_JPEG_ENTROPY = re.compile(rb"(?:[^\xff]++|\xff++[\x00\xd0-\xd7])*+")
+_JPEG_FF_RUN = re.compile(rb"\xff+")
 
 
 class AuthError(Exception):
@@ -66,10 +67,10 @@ def validate_jpeg(
     progressive = False
     scans = 0
     for _ in range(_JPEG_MAX_MARKERS):
-        if pos >= size or data[pos] != 0xFF:
+        ff_run = _JPEG_FF_RUN.match(data, pos)
+        if ff_run is None:
             raise BadResponse("invalid JPEG marker stream")
-        while pos < size and data[pos] == 0xFF:
-            pos += 1
+        pos = ff_run.end()
         if pos >= size:
             raise BadResponse("truncated JPEG header")
         marker = data[pos]
@@ -98,10 +99,14 @@ def validate_jpeg(
             if scans > scan_limit:
                 raise BadResponse(f"too many JPEG scans ({scans} > {scan_limit})")
             pos += seg_len
-            match = _JPEG_SCAN_MARKER.search(data, pos)
-            if match is None:
+            entropy = _JPEG_ENTROPY.match(data, pos)
+            pos = entropy.end() if entropy is not None else pos
+            if pos >= size:
                 return dims
-            pos = match.start()
+            ff_run = _JPEG_FF_RUN.match(data, pos)
+            if ff_run is None or ff_run.end() >= size:
+                return dims
+            pos = ff_run.end() - 1
             continue
         if marker in _JPEG_SOF:
             if dims is not None:
