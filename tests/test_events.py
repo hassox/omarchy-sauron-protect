@@ -385,6 +385,103 @@ class EventQueueTest(unittest.IsolatedAsyncioTestCase):
         self.daemon.publish([daemon_mod.Change("end", "e1", bad_event, end=10**20, forced=True)])
         self.assertTrue(any("event log:" in m["message"] for m in self.out.of("log")))
 
+    async def test_set_cameras_caps_count_and_sanitizes_patches_and_errors(self):
+        many = [protect.Camera(f"cam-{i}", name=f"Cam {i}") for i in range(protect.MAX_CAMERAS + 15)]
+        self.daemon.set_cameras(many)
+        self.assertEqual(len(self.daemon.cameras), protect.MAX_CAMERAS)
+
+        self.daemon.patch_camera({
+            "id": "cam-0",
+            "name": "Front\x1b\n" + ("z" * 200),
+            "state": "DISCONNECTED\r\n",
+        })
+        self.assertEqual(self.daemon.cameras["cam-0"].info.name, ("Front" + ("z" * 200))[:protect.MAX_TEXT])
+        self.assertEqual(self.daemon.cameras["cam-0"].info.state, "DISCONNECTED")
+
+        self.daemon.snapshot_failed("cam-0", RuntimeError("fail\x1b\n" + ("e" * 300)))
+        stored = self.daemon.snapshot_errors["cam-0"]
+        self.assertNotIn("\x1b", stored)
+        self.assertNotIn("\n", stored)
+        self.assertEqual(len(stored), protect.MAX_ERROR_TEXT)
+
+    async def test_live_caps_concurrent_viewers_and_rejects_unsafe_id(self):
+        releases: list[asyncio.Event] = []
+
+        async def fake_exec(*_args, **_kwargs):
+            gate = asyncio.Event()
+            releases.append(gate)
+            proc = mock.MagicMock(returncode=0)
+
+            async def communicate():
+                await gate.wait()
+                return b"", b""
+
+            proc.communicate = communicate
+            return proc
+
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            for _ in range(daemon_mod.MAX_LIVE_VIEWERS):
+                await self.daemon.live("cam-a")
+            await self.daemon.live("cam-a")
+            live_msgs = self.out.of("live")
+            self.assertTrue(all(m["ok"] for m in live_msgs[:-1]))
+            self.assertFalse(live_msgs[-1]["ok"])
+            self.assertIn("too many live viewers", live_msgs[-1]["message"])
+
+            releases[0].set()
+            await asyncio.sleep(0.02)
+            await self.daemon.live("cam-a")
+            self.assertTrue(self.out.of("live")[-1]["ok"])
+            for gate in releases:
+                gate.set()
+            while self.daemon.background:
+                await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
+
+    async def test_overlapping_setup_command_is_rejected(self):
+        import json
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_handle(op, cmd):
+            started.set()
+            await release.wait()
+            return {"ok": True}
+
+        self.daemon.setup.handle = slow_handle
+        await self.daemon.command(json.dumps({"cmd": "setup.probe", "host": "127.0.0.1"}).encode())
+        await asyncio.wait_for(started.wait(), 2)
+        await self.daemon.command(json.dumps({"cmd": "setup.save", "host": "127.0.0.1"}).encode())
+        setup_msgs = self.out.of("setup")
+        self.assertEqual(len(setup_msgs), 1)
+        self.assertEqual((setup_msgs[0]["op"], setup_msgs[0]["ok"]), ("save", False))
+        self.assertIn("already running", setup_msgs[0]["message"])
+
+        release.set()
+        while self.daemon.background:
+            await asyncio.gather(*list(self.daemon.background), return_exceptions=True)
+        setup_msgs = self.out.of("setup")
+        self.assertEqual((setup_msgs[-1]["op"], setup_msgs[-1]["ok"]), ("probe", True))
+
+    async def test_prune_event_images_ignores_symlinks(self):
+        import os
+
+        outside = self.env.dir / "outside.jpg"
+        outside.write_bytes(b"keep")
+        link = self.daemon.events_dir / "link.jpg"
+        link.symlink_to(outside)
+        for i in range(daemon_mod.EVENT_IMAGES_KEPT + 2):
+            path = self.daemon.events_dir / f"ev{i:03d}.jpg"
+            path.write_bytes(b"jpg")
+            os.utime(path, (1000 + i, 1000 + i))
+
+        daemon_mod._prune_event_images(self.daemon.events_dir)
+        self.assertTrue(outside.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertFalse((self.daemon.events_dir / "ev000.jpg").exists())
+        self.assertFalse((self.daemon.events_dir / "ev001.jpg").exists())
+        self.assertTrue((self.daemon.events_dir / f"ev{daemon_mod.EVENT_IMAGES_KEPT + 1:03d}.jpg").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

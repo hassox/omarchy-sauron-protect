@@ -112,11 +112,25 @@ class ResolveTest(unittest.TestCase):
         self.assertEqual(error("back"), 'no camera matches "back"')
 
 
-def _make_jpeg(width: int, height: int, sof: int = 0xC0, extra_sof: bool = False) -> bytes:
-    sof_body = bytes([8]) + height.to_bytes(2, "big") + width.to_bytes(2, "big") + bytes([1, 1, 0x11, 0])
+def _make_jpeg(
+    width: int,
+    height: int,
+    sof: int = 0xC0,
+    extra_sof: bool = False,
+    scans: int = 1,
+    components: int = 1,
+    entropy: bytes = b"\x00\xff\x00\xff\xd0\x01",
+    between_scans: bytes = b"",
+) -> bytes:
+    comp_bytes = b"".join(bytes([i + 1, 0x11, 0]) for i in range(components))
+    sof_body = bytes([8]) + height.to_bytes(2, "big") + width.to_bytes(2, "big") + bytes([components]) + comp_bytes
     sof_seg = bytes([0xFF, sof]) + (len(sof_body) + 2).to_bytes(2, "big") + sof_body
     sos_seg = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
-    return b"\xff\xd8" + sof_seg + (sof_seg if extra_sof else b"") + sos_seg + b"\xff\xd9"
+    scan_data = b"".join(
+        (between_scans if i else b"") + sos_seg + entropy
+        for i in range(scans)
+    )
+    return b"\xff\xd8" + sof_seg + (sof_seg if extra_sof else b"") + scan_data + b"\xff\xd9"
 
 
 class JpegValidationTest(unittest.TestCase):
@@ -125,7 +139,27 @@ class JpegValidationTest(unittest.TestCase):
 
         self.assertEqual(protect.validate_jpeg(mock_protect.PIXEL), (1, 1))
         self.assertEqual(protect.validate_jpeg(_make_jpeg(3840, 2160)), (3840, 2160))
-        self.assertEqual(protect.validate_jpeg(_make_jpeg(1920, 1920, sof=0xC2)), (1920, 1920))
+        self.assertEqual(protect.validate_jpeg(_make_jpeg(1920, 1920, sof=0xC2, scans=10, components=3)), (1920, 1920))
+        self.assertEqual(protect.validate_jpeg(_make_jpeg(640, 360, sof=0xC0, scans=3, components=3)), (640, 360))
+        self.assertEqual(
+            protect.validate_jpeg(_make_jpeg(64, 64, sof=0xC2, scans=2, entropy=b"\xff\x00\xff\xff\xd1\xaa")),
+            (64, 64),
+        )
+
+    def test_rejects_excessive_scans_and_post_scan_anomalies(self):
+        with self.assertRaisesRegex(protect.BadResponse, "too many JPEG scans"):
+            protect.validate_jpeg(_make_jpeg(64, 64, sof=0xC2, scans=protect.SNAPSHOT_MAX_SCANS + 1, components=3))
+        with self.assertRaisesRegex(protect.BadResponse, "too many JPEG scans"):
+            protect.validate_jpeg(_make_jpeg(64, 64, sof=0xC0, scans=2, components=1))
+        with self.assertRaisesRegex(protect.BadResponse, "too many JPEG scans"):
+            protect.validate_jpeg(_make_jpeg(64, 64, sof=0xC0, scans=4, components=3))
+        with self.assertRaisesRegex(protect.BadResponse, "unexpected JPEG marker"):
+            protect.validate_jpeg(_make_jpeg(64, 64, sof=0xC2, scans=2, between_scans=b"\xff\xdc\x00\x04\x10\x00"))
+        with self.assertRaisesRegex(protect.BadResponse, "multiple JPEG frame headers"):
+            extra_sof = _make_jpeg(64, 64, sof=0xC2)[2:15]
+            protect.validate_jpeg(_make_jpeg(64, 64, sof=0xC2, scans=2, between_scans=extra_sof))
+        with self.assertRaisesRegex(protect.BadResponse, "too many JPEG markers"):
+            protect.validate_jpeg(_make_jpeg(64, 64, sof=0xC2, scans=2, between_scans=b"\xff\xfe\x00\x02" * 260))
 
     def test_rejects_non_jpeg_corrupt_and_oversized_images(self):
         cases = [
@@ -165,6 +199,52 @@ class JpegValidationTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(protect.BadResponse, "content type"):
             asyncio.run(client.snapshot("cam-a"))
+
+    def test_clean_text_strips_control_chars_and_bounds_length(self):
+        self.assertEqual(protect.clean_text("  Front\x1b\n\tDoor  "), "FrontDoor")
+        self.assertEqual(protect.clean_text("a" * 500), "a" * protect.MAX_TEXT)
+        self.assertIsNone(protect.clean_text("\x00\x1b\n   "))
+        self.assertIsNone(protect.clean_text(123))
+        self.assertIsNone(protect.clean_text("\x00" * 50000 + "tail"))
+
+    def test_cameras_cap_and_text_sanitization(self):
+        import asyncio
+        import json
+        from unittest import mock
+        from sauron import net
+        from sauron.config import Config
+
+        cfg = Config(host="127.0.0.1", fallback_hosts=(), pin=bytes(32), api_key="mock")
+        client = protect.Protect(cfg, "127.0.0.1")
+        payload = [
+            {"id": f"cam-{i}", "name": f"  Cam\x1b{i}\n", "state": "CONNECTED\r\n", "type": "UVC\x07"}
+            for i in range(protect.MAX_CAMERAS + 25)
+        ]
+        client.http.request = mock.AsyncMock(
+            return_value=net.Response(200, [], json.dumps(payload).encode())
+        )
+        cameras = asyncio.run(client.cameras())
+        self.assertEqual(len(cameras), protect.MAX_CAMERAS)
+        self.assertEqual(cameras[0].name, "Cam0")
+        self.assertEqual(cameras[0].state, "CONNECTED")
+        self.assertEqual(cameras[0].model, "UVC")
+
+        client.http.request = mock.AsyncMock(
+            return_value=net.Response(200, [], json.dumps({"applicationVersion": "6.1.0\n\x1b"}).encode())
+        )
+        self.assertEqual(asyncio.run(client.version()), "6.1.0")
+        client.http.request = mock.AsyncMock(
+            return_value=net.Response(200, [], json.dumps({"applicationVersion": "\x1b\n"}).encode())
+        )
+        with self.assertRaises(protect.BadResponse):
+            asyncio.run(client.version())
+
+        err_body = json.dumps({"error": "bad\x1b\n" + ("x" * 400)}).encode()
+        err_text = protect._api_error(err_body)
+        self.assertTrue(err_text.startswith(": bad"))
+        self.assertNotIn("\x1b", err_text)
+        self.assertNotIn("\n", err_text)
+        self.assertLessEqual(len(err_text), protect.MAX_ERROR_TEXT + 2)
 
 
 if __name__ == "__main__":

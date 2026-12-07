@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 
 from tests import support  # noqa: F401
 from sauron import private_api
@@ -34,6 +36,21 @@ class HelpersTest(unittest.TestCase):
 
     def test_quality_maps_to_livestream_channel(self):
         self.assertEqual([private_api.channel(q) for q in ("high", "medium", "low", "other")], [0, 1, 2, 0])
+
+    def test_read_json_rejects_symlinks_and_oversized_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            good = root / "session"
+            good.write_text('{"host": "127.0.0.1"}')
+            self.assertEqual(private_api._read_json(good), {"host": "127.0.0.1"})
+
+            link = root / "session-link"
+            link.symlink_to(good)
+            self.assertIsNone(private_api._read_json(link))
+
+            huge = root / "huge"
+            huge.write_text('{"pad": "' + ("a" * 70000) + '"}')
+            self.assertIsNone(private_api._read_json(huge))
 
 
 if __name__ == "__main__":

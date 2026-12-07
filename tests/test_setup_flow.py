@@ -235,6 +235,33 @@ class SetupFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rejected", reply["message"])
         self.assertEqual(self.keyring.secrets, {})
 
+    async def test_save_rejects_non_list_or_too_many_fallbacks(self):
+        pin = await self.probe()
+        bad_type = await self.setup("save", host=self.host, pin=pin, apiKey=API_KEY, fallbacks="127.0.0.2")
+        self.assertEqual((bad_type["ok"], bad_type["field"]), (False, "fallbacks"))
+
+        too_many = [f"127.0.0.{i}:7443" for i in range(2, onboarding.MAX_FALLBACKS + 3)]
+        reply = await self.setup("save", host=self.host, pin=pin, apiKey=API_KEY, fallbacks=too_many)
+        self.assertEqual((reply["ok"], reply["field"]), (False, "fallbacks"))
+        self.assertIn(str(onboarding.MAX_FALLBACKS), reply["message"])
+
+    async def test_describe_certificate_kills_hung_openssl_and_sanitizes_cn(self):
+        proc = mock.MagicMock()
+        proc.communicate = mock.AsyncMock(return_value=(b"subject=CN=Bad\x1bName\nissuer=CN=Other\n", b""))
+        with mock.patch("asyncio.create_subprocess_exec", mock.AsyncMock(return_value=proc)):
+            cn, self_signed = await onboarding.describe_certificate(b"der")
+        self.assertEqual((cn, self_signed), ("BadName", False))
+
+        hung = mock.MagicMock()
+        hung.communicate = mock.AsyncMock(side_effect=TimeoutError)
+        hung.kill = mock.MagicMock()
+        hung.wait = mock.AsyncMock(return_value=-9)
+        with mock.patch("asyncio.create_subprocess_exec", mock.AsyncMock(return_value=hung)):
+            result = await onboarding.describe_certificate(b"der")
+        self.assertEqual(result, (None, False))
+        hung.kill.assert_called_once()
+        hung.wait.assert_awaited_once()
+
     async def test_full_setup_goes_online_and_reports_detections(self):
         backup = await support.console(api_key=API_KEY, password=PASSWORD)
         self.addAsyncCleanup(backup.stop)

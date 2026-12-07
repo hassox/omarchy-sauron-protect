@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -77,20 +78,30 @@ def pause_path() -> Path:
 
 def _read_json(path: Path) -> dict | None:
     try:
-        value = json.loads(path.read_bytes())
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            return None
+        with os.fdopen(fd, "rb") as file:
+            fd = -1
+            data = file.read(65537)
+        if len(data) > 65536:
+            return None
+        value = json.loads(data)
     except (OSError, ValueError):
         return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return value if isinstance(value, dict) else None
 
 
 def write_private(path: Path, data: bytes) -> None:
     """Atomically writes a file only the user can read, creating its directory (0700)."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as file:
-        file.write(data)
-    os.replace(tmp, path)
+    config.write_private(path, data)
 
 
 def _remove(path: Path) -> None:
