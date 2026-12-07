@@ -161,6 +161,28 @@ class JpegValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(protect.BadResponse, "too many JPEG markers"):
             protect.validate_jpeg(_make_jpeg(64, 64, sof=0xC2, scans=2, between_scans=b"\xff\xfe\x00\x02" * 260))
 
+    def test_validate_jpeg_walks_long_ff_prefixes_linearly(self):
+        import time
+
+        stuffed = _make_jpeg(64, 64, sof=0xC2, scans=1, entropy=b"\xff" * 512_000 + b"\x00")
+        t0 = time.perf_counter()
+        self.assertEqual(protect.validate_jpeg(stuffed), (64, 64))
+        self.assertLess(time.perf_counter() - t0, 0.5)
+
+        eoi_fill = _make_jpeg(64, 64, sof=0xC2, scans=1, entropy=b"\xff" * 512_000)
+        t0 = time.perf_counter()
+        self.assertEqual(protect.validate_jpeg(eoi_fill), (64, 64))
+        self.assertLess(time.perf_counter() - t0, 0.5)
+
+        with self.assertRaisesRegex(protect.BadResponse, "unexpected JPEG marker"):
+            protect.validate_jpeg(
+                _make_jpeg(64, 64, sof=0xC2, scans=1, entropy=b"\xff" * 100_000 + b"\xdc\x00\x04\x10\x00")
+            )
+        with self.assertRaisesRegex(protect.BadResponse, "too many JPEG scans"):
+            protect.validate_jpeg(
+                _make_jpeg(64, 64, sof=0xC0, scans=2, components=1, entropy=b"\xff" * 100_000)
+            )
+
     def test_rejects_non_jpeg_corrupt_and_oversized_images(self):
         cases = [
             b"",
