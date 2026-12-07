@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
@@ -16,12 +17,14 @@ SNAPSHOT_TIMEOUT = 6.0
 SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024
 SNAPSHOT_MAX_DIM = 4096
 SNAPSHOT_MAX_PIXELS = 4096 * 2160
+SNAPSHOT_MAX_SCANS = 12
 CONNECT_TIMEOUT = 3.0
 SUMMARY_MAX = 120
 PIN_HINT = "Pin your console's certificate: open the Sauron panel and set it up again"
 _JPEG_SOF = frozenset({0xC0, 0xC1, 0xC2})
-_JPEG_STANDALONE = frozenset({0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7})
+_JPEG_STANDALONE = frozenset({0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7})
 _JPEG_MAX_MARKERS = 256
+_JPEG_SCAN_MARKER = re.compile(rb"\xff++(?![\x00\xd0-\xd7])")
 
 
 class AuthError(Exception):
@@ -44,6 +47,7 @@ def validate_jpeg(
     max_bytes: int = SNAPSHOT_MAX_BYTES,
     max_dim: int = SNAPSHOT_MAX_DIM,
     max_pixels: int = SNAPSHOT_MAX_PIXELS,
+    max_scans: int = SNAPSHOT_MAX_SCANS,
 ) -> tuple[int, int]:
     """Verifies `data` is a bounded baseline/extended/progressive JPEG before image decoding."""
     if not data:
@@ -55,6 +59,9 @@ def validate_jpeg(
     pos = 2
     size = len(data)
     dims: tuple[int, int] | None = None
+    components = 0
+    progressive = False
+    scans = 0
     for _ in range(_JPEG_MAX_MARKERS):
         if pos >= size or data[pos] != 0xFF:
             raise BadResponse("invalid JPEG marker stream")
@@ -64,10 +71,14 @@ def validate_jpeg(
             raise BadResponse("truncated JPEG header")
         marker = data[pos]
         pos += 1
+        if marker == 0xD9:
+            if dims is None or scans == 0:
+                raise BadResponse("JPEG missing image data")
+            return dims
         if marker in _JPEG_STANDALONE:
             continue
-        if marker in (0x00, 0xD8, 0xD9, 0xDC, 0xDE):
-            raise BadResponse("unexpected JPEG marker before image data")
+        if marker in (0x00, 0x01, 0xD8, 0xDC, 0xDE):
+            raise BadResponse("unexpected JPEG marker")
         if pos + 2 > size:
             raise BadResponse("truncated JPEG segment")
         seg_len = int.from_bytes(data[pos: pos + 2], "big")
@@ -76,7 +87,19 @@ def validate_jpeg(
         if marker == 0xDA:
             if dims is None or seg_len < 6:
                 raise BadResponse("JPEG missing frame header")
-            return dims
+            scan_components = data[pos + 2]
+            if not 1 <= scan_components <= components or seg_len != 6 + 2 * scan_components:
+                raise BadResponse("invalid JPEG scan header")
+            scans += 1
+            scan_limit = max_scans if progressive else min(max_scans, components)
+            if scans > scan_limit:
+                raise BadResponse(f"too many JPEG scans ({scans} > {scan_limit})")
+            pos += seg_len
+            match = _JPEG_SCAN_MARKER.search(data, pos)
+            if match is None:
+                return dims
+            pos = match.start()
+            continue
         if marker in _JPEG_SOF:
             if dims is not None:
                 raise BadResponse("multiple JPEG frame headers")
@@ -91,10 +114,11 @@ def validate_jpeg(
             if width <= 0 or height <= 0 or width > max_dim or height > max_dim or width * height > max_pixels:
                 raise BadResponse(f"snapshot dimensions {width}x{height} exceed limit")
             dims = (width, height)
+            progressive = marker == 0xC2
         elif 0xC0 <= marker <= 0xCF and marker != 0xC4:
             raise BadResponse("unsupported JPEG compression format")
         pos += seg_len
-    raise BadResponse("too many JPEG header markers")
+    raise BadResponse("too many JPEG markers")
 
 
 @dataclass
